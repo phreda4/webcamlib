@@ -1,8 +1,16 @@
-cmake_minimum_required(VERSION 3.15)
-project(WebcamLib VERSION 1.1.0 LANGUAGES C)
+cmake_minimum_required(VERSION 3.16)
+
+# macOS: AVCaptureDeviceDiscoverySession requiere 10.15+ (debe fijarse antes de project())
+if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Version minima de macOS")
+endif()
+
+project(WebcamLib VERSION 1.2.0 LANGUAGES C)
 
 if(WIN32)
     enable_language(CXX)   # el backend de Media Foundation es C++
+elseif(APPLE)
+    enable_language(OBJC)  # el backend de AVFoundation es Objective-C
 endif()
 
 # ── Opciones ────────────────────────────────────────────────────────────────
@@ -58,11 +66,15 @@ if(WIN32)
     # strmiids: IID de IAMVideoProcAmp / IAMCameraControl (necesario tambien con MinGW,
     # donde los #pragma comment(lib) se ignoran)
     set(WEBCAM_PLATFORM_LIBS mf mfplat mfreadwrite mfuuid strmiids ole32 user32 shlwapi)
+elseif(APPLE)
+    set(WEBCAM_PLATFORM_SOURCES src/webcam_mac.m)
+    set(WEBCAM_PLATFORM_LIBS "-framework Foundation" "-framework AVFoundation"
+                             "-framework CoreMedia" "-framework CoreVideo")
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(WEBCAM_PLATFORM_SOURCES src/webcam_linux.c)
     set(WEBCAM_PLATFORM_LIBS m)
 else()
-    message(FATAL_ERROR "Plataforma no soportada: ${CMAKE_SYSTEM_NAME} (solo Linux y Windows)")
+    message(FATAL_ERROR "Plataforma no soportada: ${CMAKE_SYSTEM_NAME} (Linux, Windows y macOS)")
 endif()
 
 function(webcam_apply_warnings target)
@@ -106,7 +118,11 @@ if(WIN32)
         target_compile_definitions(webcam PRIVATE WEBCAM_LEGACY_WIN_RGB=0)
     endif()
     set_target_properties(webcam PROPERTIES PREFIX "")   # webcam.dll (sin "lib")
-elseif(NOT APPLE)
+elseif(APPLE)
+    # ARC para el backend Objective-C; libwebcam.dylib (CMake agrega VERSION/SOVERSION)
+    target_compile_options(webcam PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
+    set_target_properties(webcam PROPERTIES MACOSX_RPATH ON)
+else()
     target_link_options(webcam PRIVATE -Wl,--no-undefined)
 endif()
 
@@ -115,6 +131,12 @@ if(WEBCAM_OPTIMIZE_SIZE)
     if(MSVC)
         target_compile_options(webcam PRIVATE /Gy /Gw)
         target_link_options(webcam PRIVATE /OPT:REF /OPT:ICF)
+    elseif(APPLE)
+        target_compile_options(webcam PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(webcam PRIVATE -Wl,-dead_strip)
+        if(WEBCAM_STRIP)
+            target_link_options(webcam PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,-x>)
+        endif()
     else()
         target_compile_options(webcam PRIVATE -ffunction-sections -fdata-sections)
         target_link_options(webcam PRIVATE -Wl,--gc-sections)
@@ -174,7 +196,7 @@ if(WEBCAM_BUILD_TESTS)
     add_test(NAME webcam_abi_v1 COMMAND webcam_abi_v1)
 
     # Todos los simbolos exportados por la libreria original deben seguir exportandose
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test(NAME webcam_exports
                  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_exports.sh $<TARGET_FILE:webcam>)
     endif()

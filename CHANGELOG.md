@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0
+
+### Agregado: soporte para macOS (AVFoundation)
+- Nuevo backend `src/webcam_mac.m`: enumeracion, capacidades, captura zero-copy (YUYV/UYVY/BGR32 nativos),
+  NV12 por copia, RGB24/RGB32/BGR24 por conversion, `webcam_reopen`, deteccion de desconexion y timeout real.
+- `libwebcam.dylib` universal (arm64 + x86_64), version minima macOS 10.15. CMake requiere 3.16 (lenguaje OBJC).
+- Pide el permiso de camara al abrir; nuevo error `WEBCAM_ERR_PERMISSION` (-11).
+- Nuevo formato `WEBCAM_FMT_UYVY` (8) con conversion a RGB/BGR; helpers `webcam_internal_uyvy_to_yuyv` y
+  `webcam_internal_pack_nv12` cubiertos por tests en Linux.
+- Limitaciones: sin controles de imagen (brillo, contraste, ...), sin I420 ni MJPEG.
+- Cambios aditivos: el ABI de la v1 original se mantiene; `tools/check_exports.sh` tambien verifica `libwebcam.dylib`.
+- CI: pata `macos-universal` marcada como experimental hasta que se valide en un Mac real.
+
 ## 1.1.0
 
 Reemplazo directo de la libreria original: **todos los cambios son aditivos** (ABI compatible).

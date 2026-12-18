@@ -34,6 +34,15 @@ int    webcam_internal_is_rgb_family(WebcamPixelFormat f);
 int    webcam_internal_convert(const WebcamSrc *src, WebcamPixelFormat out,
                                unsigned char *dst, size_t dst_size);
 
+/* UYVY -> YUYV (intercambia los bytes de cada par). dst contiguo, stride w*2. */
+void   webcam_internal_uyvy_to_yuyv(const unsigned char *src, int src_stride, int w, int h,
+                                    unsigned char *dst);
+/* Copia un NV12 de dos planos separados (cada uno con su stride) a un buffer contiguo con
+ * stride w. dst necesita w*h + w*((h+1)/2) bytes. Un CVPixelBuffer no garantiza planos contiguos. */
+void   webcam_internal_pack_nv12(const unsigned char *y, int ystride,
+                                 const unsigned char *uv, int uvstride,
+                                 int w, int h, unsigned char *dst);
+
 /* Implementada por cada backend. extended=0 -> solo formatos de la API original. */
 WebcamCapabilities* webcam_internal_query_capabilities(int device_index, int extended);
 

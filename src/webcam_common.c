@@ -40,6 +40,7 @@ WEBCAM_API const char* webcam_strerror(int err) {
         case WEBCAM_ERR_FORMAT:       return "No se pudo negociar un formato utilizable";
         case WEBCAM_ERR_NOMEM:        return "Sin memoria";
         case WEBCAM_ERR_IO:           return "Error de entrada/salida";
+        case WEBCAM_ERR_PERMISSION:   return "Permiso de camara denegado";
         default:                      return "Error desconocido";
     }
 }
@@ -64,7 +65,7 @@ int webcam_internal_bpp(WebcamPixelFormat f) {
     switch (f) {
         case WEBCAM_FMT_RGB24: case WEBCAM_FMT_BGR24: return 3;
         case WEBCAM_FMT_RGB32: case WEBCAM_FMT_BGR32: return 4;
-        case WEBCAM_FMT_YUYV:                          return 2;
+        case WEBCAM_FMT_YUYV: case WEBCAM_FMT_UYVY:    return 2;
         default:                                       return 0;
     }
 }
@@ -96,7 +97,7 @@ WEBCAM_API size_t webcam_calc_frame_size(WebcamPixelFormat format, int width, in
     switch (format) {
         case WEBCAM_FMT_RGB24: case WEBCAM_FMT_BGR24: return pixels * 3;
         case WEBCAM_FMT_RGB32: case WEBCAM_FMT_BGR32: return pixels * 4;
-        case WEBCAM_FMT_YUYV:                          return pixels * 2;
+        case WEBCAM_FMT_YUYV: case WEBCAM_FMT_UYVY:    return pixels * 2;
         case WEBCAM_FMT_YUV420: case WEBCAM_FMT_NV12:  return pixels * 3 / 2;
         default:                                       return bytesused;   /* MJPEG */
     }
@@ -197,13 +198,16 @@ static void convert_packed_rgb(const WebcamSrc *src, WebcamPixelFormat out, unsi
 
 static void convert_yuyv(const WebcamSrc *src, WebcamPixelFormat out, unsigned char *dst) {
     int w = src->width, h = src->height, obpp = webcam_internal_bpp(out);
+    int uyvy = (src->format == WEBCAM_FMT_UYVY);
     for (int y = 0; y < h; y++) {
         const unsigned char *s = row_ptr(src, y);
         unsigned char *d = dst + (size_t)y * (size_t)w * (size_t)obpp;
         for (int x = 0; x + 1 < w; x += 2, s += 4, d += 2 * obpp) {
             int r, g, b;
-            yuv_to_rgb(s[0], s[1], s[3], &r, &g, &b); put_px(d,        out, r, g, b);
-            yuv_to_rgb(s[2], s[1], s[3], &r, &g, &b); put_px(d + obpp, out, r, g, b);
+            int y0 = uyvy ? s[1] : s[0], u = uyvy ? s[0] : s[1];
+            int y1 = uyvy ? s[3] : s[2], v = uyvy ? s[2] : s[3];
+            yuv_to_rgb(y0, u, v, &r, &g, &b); put_px(d,        out, r, g, b);
+            yuv_to_rgb(y1, u, v, &r, &g, &b); put_px(d + obpp, out, r, g, b);
         }
     }
 }
@@ -241,8 +245,8 @@ int webcam_internal_convert(const WebcamSrc *src, WebcamPixelFormat out,
         return WEBCAM_ERR_INVALID_ARG;
 
     /* Los formatos con submuestreo de croma exigen dimensiones pares */
-    if ((src->format == WEBCAM_FMT_YUYV || src->format == WEBCAM_FMT_YUV420 ||
-         src->format == WEBCAM_FMT_NV12) && ((src->width | src->height) & 1))
+    if ((src->format == WEBCAM_FMT_YUYV || src->format == WEBCAM_FMT_UYVY ||
+         src->format == WEBCAM_FMT_YUV420 || src->format == WEBCAM_FMT_NV12) && ((src->width | src->height) & 1))
         return WEBCAM_ERR_FORMAT;
 
     WebcamSrc t = *src;
@@ -256,6 +260,7 @@ int webcam_internal_convert(const WebcamSrc *src, WebcamPixelFormat out,
             return WEBCAM_OK;
 
         case WEBCAM_FMT_YUYV:
+        case WEBCAM_FMT_UYVY:
             convert_yuyv(&t, out, dst);
             return WEBCAM_OK;
 
@@ -278,6 +283,26 @@ int webcam_internal_convert(const WebcamSrc *src, WebcamPixelFormat out,
         default:
             return WEBCAM_ERR_UNSUPPORTED;
     }
+}
+
+void webcam_internal_uyvy_to_yuyv(const unsigned char *src, int src_stride, int w, int h,
+                                  unsigned char *dst) {
+    for (int y = 0; y < h; y++) {
+        const unsigned char *s = src + (size_t)y * (size_t)src_stride;
+        unsigned char *d = dst + (size_t)y * (size_t)w * 2u;
+        for (int x = 0; x + 1 < w; x += 2, s += 4, d += 4) {
+            d[0] = s[1]; d[1] = s[0]; d[2] = s[3]; d[3] = s[2];
+        }
+    }
+}
+
+void webcam_internal_pack_nv12(const unsigned char *y, int ystride, const unsigned char *uv, int uvstride,
+                               int w, int h, unsigned char *dst) {
+    for (int r = 0; r < h; r++)
+        memcpy(dst + (size_t)r * (size_t)w, y + (size_t)r * (size_t)ystride, (size_t)w);
+    unsigned char *d = dst + (size_t)w * (size_t)h;
+    for (int r = 0; r < (h + 1) / 2; r++)
+        memcpy(d + (size_t)r * (size_t)w, uv + (size_t)r * (size_t)uvstride, (size_t)w);
 }
 
 WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, int stride, WebcamPixelFormat out,

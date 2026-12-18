@@ -45,18 +45,21 @@ typedef enum {
     WEBCAM_ERR_BUSY          = -7,   /* dispositivo en uso por otro proceso */
     WEBCAM_ERR_FORMAT        = -8,   /* no se pudo negociar un formato utilizable */
     WEBCAM_ERR_NOMEM         = -9,
-    WEBCAM_ERR_IO            = -10
+    WEBCAM_ERR_IO            = -10,
+    WEBCAM_ERR_PERMISSION    = -11   /* macOS: acceso a la camara denegado (Privacidad > Camara) */
 } WebcamError;
 
 /* ── Formatos de pixel ─────────────────────────────────────────────────── */
 /* Orden de bytes EN MEMORIA:
- *   YUYV  : Y0,U,Y1,V      YUV420: plano Y + plano U + plano V (I420)
+ *   YUYV  : Y0,U,Y1,V      UYVY  : U,Y0,V,Y1      YUV420: plano Y + plano U + plano V (I420)
  *   NV12  : plano Y + plano UV intercalado       MJPEG : JPEG comprimido
  *   BGR24 : B,G,R          BGR32 : B,G,R,A
  *   RGB24 : Linux R,G,B    RGB32 : Linux R,G,B,A
  *           Windows (compatibilidad con la libreria original): B,G,R / B,G,R,A  (DIB de MF)
  *
- * Para un orden identico en ambas plataformas pedir BGR24/BGR32 (siempre B,G,R) o convertir
+ *   macOS: RGB24/RGB32 son R,G,B[,A] (no hay legado); BGR32 es nativo (zero-copy).
+ *
+ * Para un orden identico en todas las plataformas pedir BGR24/BGR32 (siempre B,G,R) o convertir
  * con webcam_convert_frame. Si la camara no entrega nativamente un formato RGB/BGR, la libreria
  * negocia YUYV/MJPEG/NV12 y convierte por software (en ese caso NO hay zero-copy). */
 typedef enum {
@@ -67,7 +70,8 @@ typedef enum {
     WEBCAM_FMT_MJPEG  = 4,
     WEBCAM_FMT_NV12   = 5,
     WEBCAM_FMT_BGR24  = 6,
-    WEBCAM_FMT_BGR32  = 7
+    WEBCAM_FMT_BGR32  = 7,
+    WEBCAM_FMT_UYVY   = 8     /* U,Y0,V,Y1 (formato nativo de la mayoria de camaras en macOS) */
 } WebcamPixelFormat;
 
 typedef struct Webcam Webcam;

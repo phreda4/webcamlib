@@ -46,6 +46,7 @@ jobs:
   build:
     name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -54,6 +55,9 @@ jobs:
           - { name: linux-arm64,   os: ubuntu-24.04-arm, args: "-DWEBCAM_WARNINGS_AS_ERRORS=ON", arch: arm64 }
           - { name: windows-x64,   os: windows-latest,   args: "-A x64",   arch: x64 }
           - { name: windows-arm64, os: windows-11-arm,   args: "-A ARM64", arch: arm64 }
+          # macOS: dylib universal (arm64 + x86_64). Backend AVFoundation escrito sin acceso a un Mac:
+          # "experimental" = si falla no bloquea el release. Quitar la marca cuando pase en verde.
+          - { name: macos-universal, os: macos-latest, args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"', arch: universal, experimental: true }
 
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +89,14 @@ jobs:
           readelf -d dist/lib/libwebcam.so | grep -E "SONAME|NEEDED"
           ls -l dist/lib/libwebcam.so.* dist-mjpeg/lib/libwebcam.so.* | awk '{print $5, $9}'
 
+      - name: Verificar simbolos y tamano (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sh tools/check_exports.sh dist/lib/libwebcam.dylib
+          lipo -info dist/lib/libwebcam.dylib
+          otool -L dist/lib/libwebcam.dylib
+          ls -l dist/lib/libwebcam*.dylib dist-mjpeg/lib/libwebcam*.dylib | awk '{print $5, $9}'
+
       - name: Entorno MSVC (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -109,6 +121,15 @@ jobs:
             cp dist/lib/webcam.lib package/
             cp dist-mjpeg/bin/webcam.dll package/mjpeg/
             cp dist-mjpeg/lib/webcam.lib package/mjpeg/
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            # archivo real (sin symlinks) con el install name y la firma ad-hoc coherentes
+            cp -L dist/lib/libwebcam.dylib package/libwebcam.dylib
+            cp -L dist-mjpeg/lib/libwebcam.dylib package/mjpeg/libwebcam.dylib
+            for f in package/libwebcam.dylib package/mjpeg/libwebcam.dylib; do
+              install_name_tool -id "@rpath/libwebcam.dylib" "$f"
+              codesign --force --sign - "$f"
+            done
+            cp dist/lib/pkgconfig/webcam.pc package/
           else
             # copiar el archivo REAL con el nombre sin version (sin symlinks): libwebcam.so
             cp -L dist/lib/libwebcam.so package/libwebcam.so

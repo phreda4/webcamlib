@@ -1,14 +1,14 @@
 # webcamlib
 
-Libreria C para capturar video de webcams con **zero-copy**, en **Linux (V4L2)** y **Windows (Media Foundation)**,
-con una API unica y chica. Se compila como `libwebcam.so` / `webcam.dll`.
+Libreria C para capturar video de webcams con **zero-copy**, en **Linux (V4L2)**, **Windows (Media Foundation)** y
+**macOS (AVFoundation)**, con una API unica y chica. Se compila como `libwebcam.so` / `webcam.dll` / `libwebcam.dylib`.
 
 - Enumeracion de camaras, consulta de modos (formato, resolucion, fps) y seleccion automatica del mejor.
 - Captura zero-copy: el puntero del frame apunta al buffer del driver.
 - Conversion por software a RGB24 / RGB32 / BGR24 / BGR32 (desde YUYV, I420, NV12 y, opcionalmente, MJPEG).
 - Controles (brillo, contraste, exposicion, foco, zoom, ganancia, balance de blancos...) con rangos y valores normalizados.
 - Recuperacion ante desconexion (`webcam_reopen`) y codigos de error uniformes.
-- Tests sin hardware (backend simulado), CI y binarios para Linux x64/arm64 y Windows x64/arm64.
+- Tests sin hardware (backend simulado), CI y binarios para Linux x64/arm64, Windows x64/arm64 y macOS universal.
 
 ## Compatibilidad con la libreria original (reemplazo directo)
 
@@ -48,9 +48,11 @@ cmake --install build --config MinSizeRel --prefix dist
 | `WEBCAM_WARNINGS_AS_ERRORS`   | OFF     | `-Werror` / `/WX`                                                        |
 | `WEBCAM_SANITIZE`             | OFF     | Tests con ASan + UBSan (GCC/Clang)                                       |
 
-Requisitos: CMake >= 3.15 y un compilador C (en Windows tambien C++17; MSVC o MinGW).
-En Linux solo se usan los headers del kernel (`linux/videodev2.h`); no hay dependencias externas
-(tampoco `libm`).
+Requisitos: CMake >= 3.16 y un compilador C (en Windows tambien C++17, MSVC o MinGW; en macOS, Xcode o las
+Command Line Tools para Objective-C). En Linux solo se usan los headers del kernel (`linux/videodev2.h`);
+no hay dependencias externas (tampoco `libm`). En macOS se enlazan los frameworks del sistema
+(`AVFoundation`, `CoreMedia`, `CoreVideo`, `Foundation`); version minima 10.15
+(`-DCMAKE_OSX_DEPLOYMENT_TARGET=...`). Para un binario universal: `-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"`.
 
 ### Tamano
 
@@ -63,9 +65,10 @@ defecto) y compilar con `-O3` sin `strip`.
 ### Binarios precompilados (GitHub Actions)
 
 El workflow `.github/workflows/build.yml` compila y prueba en cada push/PR y publica artefactos
-`webcam-linux-x64`, `webcam-linux-arm64`, `webcam-windows-x64` y `webcam-windows-arm64`.
+`webcam-linux-x64`, `webcam-linux-arm64`, `webcam-windows-x64`, `webcam-windows-arm64` y `webcam-macos-universal`.
 Cada zip trae la variante **lite** (reemplazo directo, en la raiz) y la variante **con MJPEG** en `mjpeg/`.
-En Linux se entrega el archivo real `libwebcam.so` (sin symlinks). Para publicar un release:
+En Linux se entrega el archivo real `libwebcam.so` y en macOS `libwebcam.dylib` (sin symlinks, firmado ad-hoc).
+La pata de macOS esta marcada como **experimental** en el workflow (ver "macOS"). Para publicar un release:
 
 ```bash
 git tag v1.1.0 && git push --tags
@@ -126,7 +129,8 @@ Orden de bytes **en memoria**:
 | Formato                      | Descripcion                          | Zero-copy                              |
 |------------------------------|--------------------------------------|----------------------------------------|
 | `WEBCAM_FMT_YUYV`            | Y0 U Y1 V (4:2:2 empaquetado)        | si (Linux y Windows)                   |
-| `WEBCAM_FMT_NV12`            | plano Y + plano UV intercalado       | si                                     |
+| `WEBCAM_FMT_UYVY`            | U Y0 V Y1 (nativo de las camaras en macOS) | si                               |
+| `WEBCAM_FMT_NV12`            | plano Y + plano UV intercalado       | si (Linux/Windows); copia en macOS     |
 | `WEBCAM_FMT_YUV420`          | I420: planos Y, U, V                 | si (segun camara)                      |
 | `WEBCAM_FMT_MJPEG`           | JPEG comprimido por frame            | si                                     |
 | `WEBCAM_FMT_BGR24` / `BGR32` | B,G,R / B,G,R,A                      | si en Windows; por conversion en Linux |
@@ -159,6 +163,7 @@ causa en `webcam_last_error()` (por hilo). `webcam_strerror(code)` da un texto l
 | `WEBCAM_ERR_DISCONNECTED`    | camara desconectada -> `webcam_reopen()`            |
 | `WEBCAM_ERR_BUSY`            | en uso por otra aplicacion                          |
 | `WEBCAM_ERR_NO_DEVICE`       | indice inexistente / sin permisos                   |
+| `WEBCAM_ERR_PERMISSION`      | macOS: acceso a la camara denegado                  |
 | `WEBCAM_ERR_FORMAT`          | no se pudo negociar un formato utilizable           |
 | `WEBCAM_ERR_UNSUPPORTED`     | control, formato o funcion no soportada             |
 | `WEBCAM_ERR_INVALID_ARG`, `NOMEM`, `IO`, `GENERIC` | ver `webcam.h`                  |
@@ -192,9 +197,32 @@ video processing habilitado, asi que puede entregar RGB32/NV12/YUY2 aunque la ca
 `webcam_query_capabilities` lista los modos **nativos** de la camara. `ReadSample` es bloqueante: el
 timeout de `webcam_set_timeout` solo acota los reintentos ante samples vacios.
 
+**macOS** (`src/webcam_mac.m`, AVFoundation; version minima 10.15)
+
+- **Permiso de camara**: la primera vez, `webcam_open` dispara el dialogo del sistema y espera la respuesta; si se
+  deniega devuelve `WEBCAM_ERR_PERMISSION` (cambiarlo en *Ajustes > Privacidad y seguridad > Camara*). Un programa
+  de terminal usa el permiso de la app de terminal; una app empaquetada (`.app`) necesita `NSCameraUsageDescription`
+  en su `Info.plist`.
+- **Formatos**: `YUYV`, `UYVY`, `NV12`, `BGR32` y, por conversion por software, `RGB24/RGB32/BGR24`.
+  AVFoundation convierte el formato de pixel, asi que cualquier resolucion de la camara se puede pedir en cualquiera
+  de ellos. Si la camara solo ofrece UYVY (lo habitual) y se pide `YUYV`, se intercambian los bytes (copia).
+  `NV12` se copia a un buffer contiguo (los planos de un `CVPixelBuffer` no lo son). `YUV420` (I420) y `MJPEG`
+  devuelven error: AVFoundation entrega el MJPEG ya decodificado.
+- `RGB24/RGB32` son siempre R,G,B[,A] (no hay "legado" en macOS).
+- **Controles**: AVFoundation no expone brillo, contraste, exposicion, etc. de camaras UVC; esas funciones
+  devuelven `WEBCAM_ERR_UNSUPPORTED` (`webcam_get_parameter` devuelve -1). Haria falta IOKit/UVC.
+- **Indices**: posicion en la lista de dispositivos (camara integrada, USB, Continuity Camera). `path` = `uniqueID`.
+- **Frames con relleno**: si el `bytesPerRow` del driver tiene padding, el frame se compacta a `stride = ancho*bytes`
+  (en vez de zero-copy) para no romper bindings que asumen filas contiguas.
+- **Cargar la libreria**: usar la ruta a `libwebcam.dylib`. Si se descarga con el navegador, macOS le pone la marca de
+  cuarentena: `xattr -d com.apple.quarantine libwebcam.dylib`.
+- **Estado**: escrito sin acceso a un Mac ni al SDK de Apple. Se compila para arm64 y x86_64 contra headers simulados
+  (sintaxis y ARC) y su logica de pixeles esta cubierta por tests en Linux, pero **no se ha ejecutado con una camara
+  real**; el primer run de la pata macOS del workflow es la prueba de fuego.
+
 ## Tests
 
-`ctest` ejecuta contra un backend simulado (`src/webcam_fake.c`, patron de 4 colores):
+`ctest` (tambien en macOS) ejecuta contra un backend simulado (`src/webcam_fake.c`, patron de 4 colores):
 `tests/test_main.c` (negociacion de formato, conversion de todos los formatos, stride negativo, MJPEG,
 controles, desconexion/reapertura, argumentos invalidos), `tests/test_abi_v1.c` (compatibilidad binaria con
 la libreria original) y, en Linux, la verificacion de simbolos exportados. Las pruebas con hardware real

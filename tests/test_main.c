@@ -3,6 +3,7 @@
 // ============================================================================
 #include "webcam.h"
 #include "webcam_fake.h"
+#include "webcam_internal.h"
 #include "mjpeg_data.h"
 #include <stddef.h>
 #include <stdio.h>
@@ -242,6 +243,41 @@ static void test_negative_stride(void) {
     CHECK(px_is(out + 0, 0, 0, 255, 0) && px_is(out + 9, 0, 255, 0, 0));
 }
 
+static void test_uyvy_and_pack(void) {
+    printf("UYVY, NV12 de dos planos (backend macOS)\n");
+    /* 4x2: dos pixeles rojos y dos verdes por fila. UYVY = U,Y0,V,Y1 */
+    unsigned char uyvy[2][8 + 4];                       /* stride 12: 4 bytes de relleno */
+    for (int r = 0; r < 2; r++) {
+        unsigned char row[12] = { 90,82,240,82,  54,145,34,145,  0xEE,0xEE,0xEE,0xEE };
+        memcpy(uyvy[r], row, sizeof row);
+    }
+    WebcamFrame f = { &uyvy[0][0], 4, 2, 24, WEBCAM_FMT_UYVY, 0 };
+    unsigned char rgb[4 * 2 * 3];
+    CHECK(webcam_convert_frame(&f, 12, WEBCAM_FMT_RGB24, rgb, sizeof rgb) == 0);
+    CHECK(px_is(rgb + 0, 255, 0, 0, 10) && px_is(rgb + 3, 255, 0, 0, 10));
+    CHECK(px_is(rgb + 6, 0, 255, 0, 10) && px_is(rgb + 9, 0, 255, 0, 10));
+    CHECK(px_is(rgb + 12, 255, 0, 0, 10));              /* segunda fila: respeta el stride */
+    CHECK(webcam_calc_frame_size(WEBCAM_FMT_UYVY, 640, 480, 0) == 640u * 480u * 2u);
+    CHECK(strlen(webcam_strerror(WEBCAM_ERR_PERMISSION)) > 0);
+
+    /* UYVY -> YUYV y luego convertir da lo mismo que convertir el UYVY directo */
+    unsigned char yuyv[4 * 2 * 2], rgb2[4 * 2 * 3];
+    webcam_internal_uyvy_to_yuyv(&uyvy[0][0], 12, 4, 2, yuyv);
+    CHECK(yuyv[0] == 82 && yuyv[1] == 90 && yuyv[2] == 82 && yuyv[3] == 240);
+    WebcamFrame fy = { yuyv, 4, 2, sizeof yuyv, WEBCAM_FMT_YUYV, 0 };
+    CHECK(webcam_convert_frame(&fy, 0, WEBCAM_FMT_RGB24, rgb2, sizeof rgb2) == 0);
+    CHECK(memcmp(rgb, rgb2, sizeof rgb) == 0);
+
+    /* NV12 con planos separados y strides con relleno -> buffer contiguo */
+    unsigned char yp[2][8], uvp[1][8], packed[4 * 2 + 4 * 1];
+    memset(yp, 0xAA, sizeof yp); memset(uvp, 0xBB, sizeof uvp);
+    for (int r = 0; r < 2; r++) for (int x = 0; x < 4; x++) yp[r][x] = (unsigned char)(10 * r + x);
+    for (int x = 0; x < 4; x++) uvp[0][x] = (unsigned char)(100 + x);
+    webcam_internal_pack_nv12(&yp[0][0], 8, &uvp[0][0], 8, 4, 2, packed);
+    CHECK(packed[0] == 0 && packed[3] == 3 && packed[4] == 10 && packed[7] == 13);
+    CHECK(packed[8] == 100 && packed[11] == 103);
+}
+
 static void test_mjpeg(void) {
     printf("MJPEG (con y sin tablas Huffman)\n");
 #ifndef WEBCAM_TEST_MJPEG
@@ -286,6 +322,7 @@ int main(void) {
     test_disconnect();
     test_invalid();
     test_negative_stride();
+    test_uyvy_and_pack();
     test_mjpeg();
     printf("\n%d comprobaciones, %d fallos\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
