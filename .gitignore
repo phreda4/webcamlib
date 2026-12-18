@@ -6,3 +6,5 @@ build*/
 dist/
 package/
 *.ppm
+a.out
+*.out

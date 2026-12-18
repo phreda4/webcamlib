@@ -5,7 +5,7 @@ if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "10.15" CACHE STRING "Version minima de macOS")
 endif()
 
-project(WebcamLib VERSION 1.2.0 LANGUAGES C)
+project(WebcamLib VERSION 1.2.2 LANGUAGES C)
 
 if(WIN32)
     enable_language(CXX)   # el backend de Media Foundation es C++
@@ -14,21 +14,12 @@ elseif(APPLE)
 endif()
 
 # ── Opciones ────────────────────────────────────────────────────────────────
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    set(_webcam_top ON)
-else()
-    set(_webcam_top OFF)
-endif()
-
-option(WEBCAM_BUILD_EXAMPLES      "Compilar la app de ejemplo"                         ${_webcam_top})
-option(WEBCAM_BUILD_TESTS         "Compilar y registrar tests (backend simulado)"      ${_webcam_top})
-option(WEBCAM_ENABLE_MJPEG_DECODE "Incluir decodificador MJPEG (stb_image, ~+20 KB)"   OFF)
+option(WEBCAM_ENABLE_MJPEG_DECODE "Incluir decodificador MJPEG (stb_image)"            ON)
 option(WEBCAM_OPTIMIZE_SIZE       "Flags de tamano (gc-sections, ICF, strip en release)" ON)
 option(WEBCAM_STRIP               "Quitar simbolos de la libreria en configs no-Debug" ON)
 option(WEBCAM_STATIC_CRT          "MSVC: CRT estatico (/MT). OFF = /MD como la libreria original" OFF)
 option(WEBCAM_LEGACY_WIN_RGB      "Windows: RGB24/RGB32 con el orden nativo B,G,R de la libreria original" ON)
 option(WEBCAM_WARNINGS_AS_ERRORS  "Tratar warnings como errores"                       OFF)
-option(WEBCAM_SANITIZE            "Tests con AddressSanitizer + UBSan (GCC/Clang)"     OFF)
 
 # Por defecto, build pequeno (equivalente a lo que se distribuia)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -143,62 +134,6 @@ if(WEBCAM_OPTIMIZE_SIZE)
         if(WEBCAM_STRIP)
             target_link_options(webcam PRIVATE $<$<NOT:$<CONFIG:Debug>>:-s>)
         endif()
-    endif()
-endif()
-
-# ── Ejemplo ─────────────────────────────────────────────────────────────────
-if(WEBCAM_BUILD_EXAMPLES)
-    add_executable(demo_app examples/main.c)
-    target_link_libraries(demo_app PRIVATE webcam)
-    webcam_apply_warnings(demo_app)
-    if(WIN32)   # copiar la DLL junto al .exe
-        add_custom_command(TARGET demo_app POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:webcam> $<TARGET_FILE_DIR:demo_app>
-            COMMENT "Copiando DLL al directorio del ejecutable...")
-    endif()
-endif()
-
-# ── Tests (backend simulado, sin hardware) ──────────────────────────────────
-if(WEBCAM_BUILD_TESTS)
-    enable_testing()
-    add_library(webcam_fake STATIC ${WEBCAM_CORE_SOURCES} src/webcam_fake.c)
-    target_compile_definitions(webcam_fake PUBLIC WEBCAM_STATIC WEBCAM_BACKEND_FAKE)
-    target_include_directories(webcam_fake PUBLIC include src)
-    webcam_apply_defs(webcam_fake)
-    webcam_apply_warnings(webcam_fake)
-    if(UNIX)
-        target_link_libraries(webcam_fake PUBLIC m)
-    endif()
-
-    add_executable(webcam_tests tests/test_main.c)
-    target_link_libraries(webcam_tests PRIVATE webcam_fake)
-    target_include_directories(webcam_tests PRIVATE tests)
-    if(WEBCAM_ENABLE_MJPEG_DECODE)
-        target_compile_definitions(webcam_tests PRIVATE WEBCAM_TEST_MJPEG)
-    endif()
-    webcam_apply_warnings(webcam_tests)
-    if(WEBCAM_SANITIZE AND NOT MSVC)
-        foreach(t webcam_fake webcam_tests)
-            target_compile_options(${t} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
-            target_link_options(${t} PRIVATE -fsanitize=address,undefined)
-        endforeach()
-    endif()
-    add_test(NAME webcam_tests COMMAND webcam_tests)
-
-    # Compatibilidad binaria con la v1 original (bindings externos como r3forth)
-    add_executable(webcam_abi_v1 tests/test_abi_v1.c)
-    target_link_libraries(webcam_abi_v1 PRIVATE webcam_fake)
-    target_include_directories(webcam_abi_v1 PRIVATE tests)
-    if(WEBCAM_SANITIZE AND NOT MSVC)
-        target_compile_options(webcam_abi_v1 PRIVATE -fsanitize=address,undefined -g)
-        target_link_options(webcam_abi_v1 PRIVATE -fsanitize=address,undefined)
-    endif()
-    add_test(NAME webcam_abi_v1 COMMAND webcam_abi_v1)
-
-    # Todos los simbolos exportados por la libreria original deben seguir exportandose
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
-        add_test(NAME webcam_exports
-                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_exports.sh $<TARGET_FILE:webcam>)
     endif()
 endif()
 

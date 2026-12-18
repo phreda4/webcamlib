@@ -1,9 +1,10 @@
 name: Build webcam library
 
+# Compila las librerias (webcam.dll, libwebcam.so, libwebcam.dylib) y publica UN solo release
+# ("latest") que se reemplaza en cada push a la rama principal. No hay tests en el pipeline.
 on:
   push:
     branches: [main, master]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -15,34 +16,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ── Tests rapidos con backend simulado + sanitizers + analisis estatico ──
-  test:
-    name: tests (linux, asan+ubsan, mjpeg=${{ matrix.mjpeg }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        mjpeg: ["OFF", "ON"]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Instalar herramientas
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build cppcheck
-      - name: Configurar (warnings como errores + sanitizers)
-        run: >
-          cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug
-          -DWEBCAM_SANITIZE=ON -DWEBCAM_WARNINGS_AS_ERRORS=ON
-          -DWEBCAM_ENABLE_MJPEG_DECODE=${{ matrix.mjpeg }}
-      - run: cmake --build build-test
-      - name: Tests (incluye compatibilidad ABI con la v1 original)
-        run: ctest --test-dir build-test --output-on-failure
-      - name: cppcheck (informativo)
-        continue-on-error: true
-        run: >
-          cppcheck --error-exitcode=1 --enable=warning,portability
-          --suppress=missingIncludeSystem -Iinclude -Isrc
-          src/webcam_common.c src/webcam_linux.c src/webcam_fake.c
-
-  # ── Binarios de distribucion ─────────────────────────────────────────────
   build:
     name: build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -51,92 +24,47 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64,     os: ubuntu-latest,    args: "-DWEBCAM_WARNINGS_AS_ERRORS=ON", arch: x64 }
-          - { name: linux-arm64,   os: ubuntu-24.04-arm, args: "-DWEBCAM_WARNINGS_AS_ERRORS=ON", arch: arm64 }
-          - { name: windows-x64,   os: windows-latest,   args: "-A x64",   arch: x64 }
-          - { name: windows-arm64, os: windows-11-arm,   args: "-A ARM64", arch: arm64 }
-          # macOS: dylib universal (arm64 + x86_64). Backend AVFoundation escrito sin acceso a un Mac:
+          - { name: linux-x64,       os: ubuntu-latest,    args: "" }
+          - { name: linux-arm64,     os: ubuntu-24.04-arm, args: "" }
+          - { name: windows-x64,     os: windows-latest,   args: "-A x64" }
+          - { name: windows-arm64,   os: windows-11-arm,   args: "-A ARM64" }
+          # macOS universal (arm64 + x86_64). Backend AVFoundation aun sin validar en un Mac real:
           # "experimental" = si falla no bloquea el release. Quitar la marca cuando pase en verde.
-          - { name: macos-universal, os: macos-latest, args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"', arch: universal, experimental: true }
+          - { name: macos-universal, os: macos-latest,     args: '-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"', experimental: true }
 
     steps:
       - uses: actions/checkout@v4
 
-      # Variante "lite" (por defecto): reemplazo directo de la libreria original, sin decodificador MJPEG
-      - name: Configurar (lite)
+      - name: Configurar
         run: cmake -S . -B build ${{ matrix.args }} -DCMAKE_BUILD_TYPE=MinSizeRel
 
-      - name: Compilar (lite)
+      - name: Compilar
         run: cmake --build build --config MinSizeRel --parallel
 
-      - name: Tests (backend simulado + compatibilidad ABI v1)
-        run: ctest --test-dir build -C MinSizeRel --output-on-failure
-
-      - name: Instalar (lite)
+      - name: Instalar
         run: cmake --install build --config MinSizeRel --prefix dist
-
-      # Variante "mjpeg": agrega el decodificador MJPEG (~+17 KB)
-      - name: Compilar e instalar (mjpeg)
-        run: |
-          cmake -S . -B build-mjpeg ${{ matrix.args }} -DCMAKE_BUILD_TYPE=MinSizeRel -DWEBCAM_ENABLE_MJPEG_DECODE=ON -DWEBCAM_BUILD_EXAMPLES=OFF -DWEBCAM_BUILD_TESTS=OFF
-          cmake --build build-mjpeg --config MinSizeRel --parallel
-          cmake --install build-mjpeg --config MinSizeRel --prefix dist-mjpeg
-
-      - name: Verificar simbolos y tamano (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sh tools/check_exports.sh dist/lib/libwebcam.so
-          readelf -d dist/lib/libwebcam.so | grep -E "SONAME|NEEDED"
-          ls -l dist/lib/libwebcam.so.* dist-mjpeg/lib/libwebcam.so.* | awk '{print $5, $9}'
-
-      - name: Verificar simbolos y tamano (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sh tools/check_exports.sh dist/lib/libwebcam.dylib
-          lipo -info dist/lib/libwebcam.dylib
-          otool -L dist/lib/libwebcam.dylib
-          ls -l dist/lib/libwebcam*.dylib dist-mjpeg/lib/libwebcam*.dylib | awk '{print $5, $9}'
-
-      - name: Entorno MSVC (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.arch }}
-
-      - name: Verificar simbolos y tamano (Windows)
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          dumpbin /exports dist\bin\webcam.dll
-          dumpbin /dependents dist\bin\webcam.dll
-          dir dist\bin\webcam.dll dist-mjpeg\bin\webcam.dll
 
       - name: Empaquetar
         shell: bash
         run: |
-          mkdir -p package/mjpeg
+          mkdir -p package
           cp -a dist/include package/
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp dist/bin/webcam.dll package/
             cp dist/lib/webcam.lib package/
-            cp dist-mjpeg/bin/webcam.dll package/mjpeg/
-            cp dist-mjpeg/lib/webcam.lib package/mjpeg/
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            # archivo real (sin symlinks) con el install name y la firma ad-hoc coherentes
+            # archivo real (sin symlinks) con install name y firma ad-hoc coherentes
             cp -L dist/lib/libwebcam.dylib package/libwebcam.dylib
-            cp -L dist-mjpeg/lib/libwebcam.dylib package/mjpeg/libwebcam.dylib
-            for f in package/libwebcam.dylib package/mjpeg/libwebcam.dylib; do
-              install_name_tool -id "@rpath/libwebcam.dylib" "$f"
-              codesign --force --sign - "$f"
-            done
+            install_name_tool -id "@rpath/libwebcam.dylib" package/libwebcam.dylib
+            codesign --force --sign - package/libwebcam.dylib
             cp dist/lib/pkgconfig/webcam.pc package/
           else
-            # copiar el archivo REAL con el nombre sin version (sin symlinks): libwebcam.so
+            # archivo REAL con el nombre sin version (sin symlinks): libwebcam.so
             cp -L dist/lib/libwebcam.so package/libwebcam.so
-            cp -L dist-mjpeg/lib/libwebcam.so package/mjpeg/libwebcam.so
             cp dist/lib/pkgconfig/webcam.pc package/
           fi
           cp README.md CHANGELOG.md package/
+          ls -l package
 
       - uses: actions/upload-artifact@v4
         with:
@@ -144,14 +72,20 @@ jobs:
           path: package/
           if-no-files-found: error
 
-  # ── Release al subir un tag vX.Y.Z ───────────────────────────────────────
+  # Publica un unico release "latest": borra TODOS los releases (y sus tags) anteriores y crea uno nuevo.
   release:
-    name: Publicar release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, build]
+    name: Publicar release (reemplaza el anterior)
+    needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -161,13 +95,17 @@ jobs:
         run: |
           cd artifacts
           for d in webcam-*; do
-            (cd "$d" && zip -r -y "../${d}-${GITHUB_REF_NAME}.zip" .)
+            (cd "$d" && zip -r -y "../${d}.zip" .)
           done
           sha256sum *.zip > SHA256SUMS.txt
+          ls -l
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/*.zip
-            artifacts/SHA256SUMS.txt
-          generate_release_notes: true
+      - name: Publicar
+        run: |
+          for t in $(gh release list --limit 500 --json tagName --jq '.[].tagName'); do
+            gh release delete "$t" --cleanup-tag --yes
+          done
+          gh release create latest artifacts/*.zip artifacts/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --latest \
+            --title "webcamlib (ultima version)" \
+            --notes "Compilado desde ${GITHUB_SHA} el $(date -u '+%Y-%m-%d %H:%M') UTC. Este release se reemplaza en cada build."

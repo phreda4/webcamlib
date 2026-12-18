@@ -105,6 +105,7 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     CMSampleBufferRef held;           /* frame entregado al usuario (retenido) */
     CVPixelBufferRef heldPixels;      /* ... con su base address bloqueada */
     BOOL running;
+    BOOL configLocked;                /* dispositivo bloqueado para configuracion */
 }
 @property(nonatomic, strong) AVCaptureSession *session;
 @property(nonatomic, strong) AVCaptureDevice *device;
@@ -196,6 +197,13 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     return WEBCAM_OK;
 }
 
+- (void)unlockConfig {
+    if (configLocked) {
+        [self.device unlockForConfiguration];
+        configLocked = NO;
+    }
+}
+
 /* Garantiza que el buffer de trabajo tenga al menos n bytes */
 - (int)ensureConv:(size_t)n {
     if (n <= convSize) return WEBCAM_OK;
@@ -223,6 +231,7 @@ static double max_fps(AVCaptureDeviceFormat *f) {
 
     NSError *err = nil;
     if (![self.device lockForConfiguration:&err]) return WEBCAM_ERR_BUSY;
+    configLocked = YES;     /* se desbloquea en -unlockConfig, tras startRunning */
     @try {
         self.device.activeFormat = best;
 
@@ -237,7 +246,6 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     } @catch (NSException *ex) {
         /* frame rate no aceptado: se usa el que traiga el formato */
     }
-    [self.device unlockForConfiguration];
 
     CMVideoDimensions d = CMVideoFormatDescriptionGetDimensions(self.device.activeFormat.formatDescription);
     actualW = (int)d.width;
@@ -257,7 +265,7 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     NSError *err = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:self.device error:&err];
     if (!input)
-        return (err.code == AVErrorDeviceAlreadyInUseByAnotherApplication) ? WEBCAM_ERR_BUSY : WEBCAM_ERR_NO_DEVICE;
+        return (err.code == AVErrorDeviceInUseByAnotherApplication) ? WEBCAM_ERR_BUSY : WEBCAM_ERR_NO_DEVICE;
 
     self.session = [[AVCaptureSession alloc] init];
     self.output = [[AVCaptureVideoDataOutput alloc] init];
@@ -270,7 +278,8 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     }
     [self.session addInput:input];
     [self.session addOutput:self.output];
-    self.session.sessionPreset = AVCaptureSessionPresetInputPriority;   /* respeta activeFormat */
+    /* macOS no tiene AVCaptureSessionPresetInputPriority: el activeFormat del dispositivo se
+     * respeta si se fija con el dispositivo bloqueado y se desbloquea DESPUES de startRunning. */
     [self.session commitConfiguration];
 
     if ((rc = [self selectActiveFormat]) != WEBCAM_OK) return rc;
@@ -282,6 +291,7 @@ static double max_fps(AVCaptureDeviceFormat *f) {
     [self.output setSampleBufferDelegate:self queue:self.queue];
 
     [self.session startRunning];
+    [self unlockConfig];   /* recien ahora: asi la sesion no restablece el formato elegido */
     running = YES;
     lastStride = 0;
     return WEBCAM_OK;
@@ -289,6 +299,7 @@ static double max_fps(AVCaptureDeviceFormat *f) {
 
 - (void)stop {
     running = NO;
+    [self unlockConfig];
     if (self.output) [self.output setSampleBufferDelegate:nil queue:nil];
     if (self.session) [self.session stopRunning];
     [self releaseHeld];

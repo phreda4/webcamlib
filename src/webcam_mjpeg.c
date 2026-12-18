@@ -40,7 +40,7 @@ unsigned char* webcam_internal_mjpeg_to_rgba(const unsigned char *data, size_t s
 
     /* stb_image NO trae tablas Huffman por defecto: ante un JPEG sin DHT devuelve una imagen
      * gris sin reportar error. Muchas webcams emiten MJPEG "abreviado" (sin DHT), asi que se
-     * inyectan las tablas estandar justo despues de SOI. Cubierto en tests/test_main.c. */
+     * inyectan las tablas estandar justo despues de SOI. */
     int comp = 0;
     unsigned char *px;
 

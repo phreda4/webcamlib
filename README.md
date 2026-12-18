@@ -8,45 +8,39 @@ Libreria C para capturar video de webcams con **zero-copy**, en **Linux (V4L2)**
 - Conversion por software a RGB24 / RGB32 / BGR24 / BGR32 (desde YUYV, I420, NV12 y, opcionalmente, MJPEG).
 - Controles (brillo, contraste, exposicion, foco, zoom, ganancia, balance de blancos...) con rangos y valores normalizados.
 - Recuperacion ante desconexion (`webcam_reopen`) y codigos de error uniformes.
-- Tests sin hardware (backend simulado), CI y binarios para Linux x64/arm64, Windows x64/arm64 y macOS universal.
+- CI y binarios para Linux x64/arm64, Windows x64/arm64 y macOS universal.
 
 ## Compatibilidad con la libreria original (reemplazo directo)
 
-La version 1.1.0 es **aditiva**: un binding existente (por ejemplo `webcam.r3` de r3forth) funciona sin cambios.
+Desde la version 1.1.0 los cambios son **aditivos**: un binding existente (por ejemplo `webcam.r3` de r3forth) funciona sin cambios.
 
 - `WebcamFrame` mide **32 bytes**, igual que antes (los bindings reservan ese espacio; agregarle campos
   corrompe la memoria que sigue). El stride se obtiene con `webcam_get_stride()`.
 - Mismos nombres, firmas y valores de enum. Se siguen exportando los 16 simbolos de la original
-  (incluido `webcam_calc_frame_size`); `tools/check_exports.sh` lo verifica en CI.
+  (incluido `webcam_calc_frame_size`); `tools/check_exports.sh <lib>` lo verifica a mano.
 - `webcam_query_capabilities()` lista solo los formatos originales (RGB24, RGB32, YUYV, YUV420, MJPEG).
   Para ver tambien NV12 / BGR24 / BGR32 usar `webcam_query_capabilities_ex(i, WEBCAM_CAPS_EXTENDED)`.
 - En Windows, `WEBCAM_FMT_RGB24/RGB32` conservan el orden nativo de Media Foundation (**B,G,R**), como antes
   (opcion `WEBCAM_LEGACY_WIN_RGB`). Para un orden igual en ambas plataformas pedir `BGR24/BGR32`
   o convertir con `webcam_convert_frame`.
 - `data` apunta a la primera fila **en memoria**, tambien en imagenes bottom-up.
-- `tests/test_abi_v1.c` incluye la cabecera original y simula la memoria de un binding (con canarios):
-  cualquier cambio de layout rompe el test.
 
 ## Compilar
 
 ```bash
-cmake -S . -B build                      # MinSizeRel por defecto (pequeno, sin simbolos)
+cmake -S . -B build                      # MinSizeRel por defecto (pequeno, sin simbolos); solo la libreria
 cmake --build build --config MinSizeRel
-ctest --test-dir build -C MinSizeRel     # tests + compatibilidad ABI con la v1 original
 cmake --install build --config MinSizeRel --prefix dist
 ```
 
 | Opcion CMake                  | Defecto | Descripcion                                                              |
 |-------------------------------|---------|--------------------------------------------------------------------------|
-| `WEBCAM_ENABLE_MJPEG_DECODE`  | OFF     | Decodificador MJPEG (`stb_image`), aprox. +17 KB                         |
+| `WEBCAM_ENABLE_MJPEG_DECODE`  | **ON**  | Decodificador MJPEG (`stb_image`), aprox. +17 KB                         |
 | `WEBCAM_OPTIMIZE_SIZE`        | ON      | `gc-sections`, `/OPT:REF,ICF`, `-ffunction-sections`                     |
 | `WEBCAM_STRIP`                | ON      | Quita simbolos en configs no-Debug (GCC/Clang/MinGW)                     |
 | `WEBCAM_STATIC_CRT`           | OFF     | MSVC: `/MT`. OFF = `/MD`, como la libreria original (DLL mucho mas chica) |
 | `WEBCAM_LEGACY_WIN_RGB`       | ON      | Windows: RGB24/RGB32 en orden B,G,R como la original                     |
-| `WEBCAM_BUILD_EXAMPLES`       | ON      | Compila `demo_app`                                                       |
-| `WEBCAM_BUILD_TESTS`          | ON      | Compila y registra los tests                                             |
 | `WEBCAM_WARNINGS_AS_ERRORS`   | OFF     | `-Werror` / `/WX`                                                        |
-| `WEBCAM_SANITIZE`             | OFF     | Tests con ASan + UBSan (GCC/Clang)                                       |
 
 Requisitos: CMake >= 3.16 y un compilador C (en Windows tambien C++17, MSVC o MinGW; en macOS, Xcode o las
 Command Line Tools para Objective-C). En Linux solo se usan los headers del kernel (`linux/videodev2.h`);
@@ -56,23 +50,23 @@ no hay dependencias externas (tampoco `libm`). En macOS se enlazan los framework
 
 ### Tamano
 
-Medido en Linux x64 con GCC, `-Os`, `strip` y `--gc-sections`: original 18.6 KB, esta version **26.9 KB**
-(sin MJPEG) y 43 KB con el decodificador MJPEG. La diferencia de ~8 KB son las funciones nuevas
-(conversion YUV, rangos de controles, codigos de error, reapertura). Lo que mas pesa es, por orden:
-el decodificador MJPEG (por eso es opcional), el CRT estatico de MSVC (`WEBCAM_STATIC_CRT`, apagado por
-defecto) y compilar con `-O3` sin `strip`.
+Medido en Linux x64 con GCC, `-Os`, `strip` y `--gc-sections`: la libreria original pesaba 18.6 KB y esta
+version **43 KB** con el decodificador MJPEG (26.9 KB con `-DWEBCAM_ENABLE_MJPEG_DECODE=OFF`). El decodificador MJPEG
+(`stb_image`) son ~17 KB; las funciones nuevas (conversion YUV, rangos de controles, errores, reapertura) ~8 KB.
+En MSVC el CRT estatico (`WEBCAM_STATIC_CRT`, apagado por defecto) agrega bastante mas; compilar con `-O3`
+sin `strip` tambien infla el binario.
 
 ### Binarios precompilados (GitHub Actions)
 
-El workflow `.github/workflows/build.yml` compila y prueba en cada push/PR y publica artefactos
+El workflow `.github/workflows/build.yml` solo **compila las librerias** y publica artefactos
 `webcam-linux-x64`, `webcam-linux-arm64`, `webcam-windows-x64`, `webcam-windows-arm64` y `webcam-macos-universal`.
-Cada zip trae la variante **lite** (reemplazo directo, en la raiz) y la variante **con MJPEG** en `mjpeg/`.
-En Linux se entrega el archivo real `libwebcam.so` y en macOS `libwebcam.dylib` (sin symlinks, firmado ad-hoc).
-La pata de macOS esta marcada como **experimental** en el workflow (ver "macOS"). Para publicar un release:
+Cada zip trae una unica variante (con decodificador MJPEG): `libwebcam.so` / `webcam.dll` (+ `webcam.lib`) /
+`libwebcam.dylib`, `webcam.h`, README y CHANGELOG; en Linux y macOS el archivo es real (sin symlinks).
 
-```bash
-git tag v1.1.0 && git push --tags
-```
+En cada push a la rama principal se publica **un unico release `latest`**: el workflow borra todos los releases
+(y sus tags) anteriores y crea uno nuevo, asi que nunca queda una lista de releases. URLs estables:
+`https://github.com/<usuario>/<repo>/releases/download/latest/webcam-windows-x64.zip` (y analogas, mas `SHA256SUMS.txt`).
+La pata de macOS esta marcada como **experimental**: si falla no bloquea el release (ver "macOS").
 
 ## Uso rapido
 
@@ -93,8 +87,6 @@ for (int i = 0; i < 100; i++) {
 }
 webcam_close(cam);
 ```
-
-Ejemplo completo en [`examples/main.c`](examples/main.c): lista camaras, elige el mejor modo, captura y guarda `frame0.ppm`.
 
 ### Elegir el mejor modo
 
@@ -216,17 +208,9 @@ timeout de `webcam_set_timeout` solo acota los reintentos ante samples vacios.
   (en vez de zero-copy) para no romper bindings que asumen filas contiguas.
 - **Cargar la libreria**: usar la ruta a `libwebcam.dylib`. Si se descarga con el navegador, macOS le pone la marca de
   cuarentena: `xattr -d com.apple.quarantine libwebcam.dylib`.
-- **Estado**: escrito sin acceso a un Mac ni al SDK de Apple. Se compila para arm64 y x86_64 contra headers simulados
-  (sintaxis y ARC) y su logica de pixeles esta cubierta por tests en Linux, pero **no se ha ejecutado con una camara
-  real**; el primer run de la pata macOS del workflow es la prueba de fuego.
-
-## Tests
-
-`ctest` (tambien en macOS) ejecuta contra un backend simulado (`src/webcam_fake.c`, patron de 4 colores):
-`tests/test_main.c` (negociacion de formato, conversion de todos los formatos, stride negativo, MJPEG,
-controles, desconexion/reapertura, argumentos invalidos), `tests/test_abi_v1.c` (compatibilidad binaria con
-la libreria original) y, en Linux, la verificacion de simbolos exportados. Las pruebas con hardware real
-deben hacerse a mano con `demo_app`.
+- **Estado**: escrito sin acceso a un Mac. Ya compila con el SDK real de Xcode (se corrigieron dos nombres de API
+  que no existian en macOS), pero **no se ha ejecutado con una camara real**: la pata macOS del workflow sigue marcada
+  como experimental.
 
 ## Licencia
 

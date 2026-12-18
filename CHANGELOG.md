@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.2
+
+### Limpieza de la distribucion
+- Se eliminan del repositorio `tests/`, `examples/`, el backend simulado (`src/webcam_fake.*`) y
+  `tools/gen_mjpeg_data.py`: el repositorio contiene solo la libreria.
+- CMake: se quitan las opciones `WEBCAM_BUILD_EXAMPLES`, `WEBCAM_BUILD_TESTS` y `WEBCAM_SANITIZE`.
+- Se elimina un archivo `a.out` vacio que se habia colado en el paquete anterior; `.gitignore` ahora lo ignora.
+- Se conservan `abi/exports_v1.txt` y `tools/check_exports.sh` para verificar a mano que la libreria siga
+  exportando los simbolos de la v1 original.
+
+## 1.2.1
+
+### Corregido (macOS)
+- Error de compilacion con el SDK real: `AVErrorDeviceAlreadyInUseByAnotherApplication` no existe, el nombre es
+  `AVErrorDeviceInUseByAnotherApplication`.
+- Error de compilacion: `AVCaptureSessionPresetInputPriority` no esta disponible en macOS. El formato activo se fija
+  con el dispositivo bloqueado y se desbloquea **despues** de `startRunning`, para que la sesion no lo restablezca.
+
+### Cambiado (build y CI)
+- `WEBCAM_ENABLE_MJPEG_DECODE` pasa a **ON** por defecto; el CI ya no genera la variante sin MJPEG.
+- `WEBCAM_BUILD_TESTS` y `WEBCAM_BUILD_EXAMPLES` pasan a **OFF** por defecto; el pipeline solo compila las librerias
+  (los tests siguen en `tests/`, ejecutables a mano).
+- Release: el workflow publica un unico release `latest` y borra los anteriores (y sus tags) en cada push a la rama
+  principal, en lugar de crear un release por tag.
+
 ## 1.2.0
 
 ### Agregado: soporte para macOS (AVFoundation)
