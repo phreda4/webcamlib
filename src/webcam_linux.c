@@ -31,6 +31,7 @@ struct Webcam {
     WebcamPixelFormat format;        /* formato que ve el usuario */
     WebcamPixelFormat native_format; /* formato que entrega el driver */
     int native_stride;
+    int last_stride;                 /* stride del ultimo frame entregado */
     int soft_convert;                /* 1 si hay conversion por software */
 
     struct { void *start; size_t length; } buffers[MAX_BUFFERS];
@@ -210,7 +211,7 @@ static const struct { uint32_t w, h; } k_std_sizes[] = {
     {1280,720},{1280,960},{1600,1200},{1920,1080},{2560,1440},{3840,2160}
 };
 
-WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
+WebcamCapabilities* webcam_internal_query_capabilities(int device_index, int extended) {
     char path[32];
     device_path(path, sizeof path, device_index);
 
@@ -233,6 +234,7 @@ WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
 
         WebcamPixelFormat wf;
         if (!v4l2_to_webcam(fd_desc.pixelformat, &wf)) continue;
+        if (!extended && wf > WEBCAM_FMT_MJPEG) continue;   /* API original: formatos 0..4 */
 
         for (unsigned si = 0; !oom; si++) {
             struct v4l2_frmsizeenum fs;
@@ -254,7 +256,7 @@ WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
 
                 oom = !fmtlist_push(&list, caps, wf, minw, minh,
                                     query_max_fps(fd, fd_desc.pixelformat, minw, minh));
-                for (size_t k = 0; k < sizeof k_std_sizes / sizeof k_std_sizes[0] && !oom; k++) {
+                for (size_t k = 0; extended && k < sizeof k_std_sizes / sizeof k_std_sizes[0] && !oom; k++) {
                     uint32_t w = k_std_sizes[k].w, h = k_std_sizes[k].h;
                     if (w <= minw || w >= maxw || h <= minh || h >= maxh) continue;
                     if ((w - minw) % sw || (h - minh) % sh) continue;
@@ -297,6 +299,7 @@ static void cam_stop(Webcam *cam) {
     cam->streaming = 0;
     cam->buffer_count = 0;
     cam->current_buffer_index = -1;
+    cam->last_stride = 0;
     memset(cam->buffers, 0, sizeof cam->buffers);
     free(cam->conv);
     cam->conv = NULL; cam->conv_size = 0;
@@ -526,9 +529,9 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
         size_t used = buf.bytesused ? buf.bytesused : expected;
 
         if (cam->soft_convert) {
-            WebcamFrame in = { src, cam->actual_width, cam->actual_height, (int)used,
-                               cam->native_format, ts, cam->native_stride };
-            int rc = webcam_convert_frame(&in, cam->format, cam->conv, cam->conv_size);
+            WebcamSrc in = { src, cam->actual_width, cam->actual_height, (int)used,
+                             cam->native_format, cam->native_stride };
+            int rc = webcam_internal_convert(&in, cam->format, cam->conv, cam->conv_size);
             requeue(cam, (int)buf.index);   /* ya copiamos: devolver el buffer al driver */
             if (rc != WEBCAM_OK) {
                 if (++bad >= MAX_BAD_FRAMES) return webcam_internal_set_error(rc);
@@ -536,12 +539,12 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
             }
             frame->data   = cam->conv;
             frame->size   = (int)cam->conv_size;
-            frame->stride = cam->actual_width * webcam_internal_bpp(cam->format);
+            cam->last_stride = cam->actual_width * webcam_internal_bpp(cam->format);
         } else {
             cam->current_buffer_index = (int)buf.index;
             frame->data   = src;                         /* ZERO-COPY */
             frame->size   = (int)used;
-            frame->stride = cam->native_stride;
+            cam->last_stride = cam->native_stride;
         }
         frame->width        = cam->actual_width;
         frame->height       = cam->actual_height;
@@ -553,6 +556,9 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
 
 /* ── Informacion ───────────────────────────────────────────────────────── */
 
+WEBCAM_API int webcam_get_stride(Webcam *cam) {
+    return cam ? (cam->last_stride ? cam->last_stride : cam->native_stride) : 0;
+}
 WEBCAM_API int webcam_get_actual_width(Webcam *cam)  { return cam ? cam->actual_width  : 0; }
 WEBCAM_API int webcam_get_actual_height(Webcam *cam) { return cam ? cam->actual_height : 0; }
 WEBCAM_API WebcamPixelFormat webcam_get_format(Webcam *cam) {

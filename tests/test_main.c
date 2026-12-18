@@ -4,6 +4,7 @@
 #include "webcam.h"
 #include "webcam_fake.h"
 #include "mjpeg_data.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,13 +19,13 @@ static int px_is(const unsigned char *p, int r, int g, int b, int tol) {
 }
 
 /* Verifica los 4 cuadrantes (rojo, verde / azul, blanco) de un frame RGB/BGR */
-static void check_quadrants(const WebcamFrame *f, int bgr) {
+static void check_quadrants(const WebcamFrame *f, int stride, int bgr) {
     int bpp = (f->format == WEBCAM_FMT_RGB24 || f->format == WEBCAM_FMT_BGR24) ? 3 : 4;
     int w = f->width, h = f->height;
     int pts[4][2] = { {w/4, h/4}, {3*w/4, h/4}, {w/4, 3*h/4}, {3*w/4, 3*h/4} };
     int rgb[4][3] = { {255,0,0}, {0,255,0}, {0,0,255}, {255,255,255} };
     for (int i = 0; i < 4; i++) {
-        const unsigned char *p = f->data + (size_t)pts[i][1] * f->stride + (size_t)pts[i][0] * bpp;
+        const unsigned char *p = f->data + (size_t)pts[i][1] * stride + (size_t)pts[i][0] * bpp;
         int r = bgr ? p[2] : p[0], b = bgr ? p[0] : p[2];
         unsigned char t[3] = { (unsigned char)r, p[1], (unsigned char)b };
         CHECK(px_is(t, rgb[i][0], rgb[i][1], rgb[i][2], 10));
@@ -39,6 +40,15 @@ static void test_info(void) {
     CHECK(strcmp(webcam_strerror(WEBCAM_OK), "OK") == 0);
     CHECK(strlen(webcam_strerror(WEBCAM_ERR_TIMEOUT)) > 0);
     CHECK(strlen(webcam_strerror(-12345)) > 0);
+
+    /* ABI: WebcamFrame congelado en 32 bytes, timestamp en el offset 24 (bindings como r3forth) */
+    CHECK(sizeof(WebcamFrame) == 32);
+    CHECK(offsetof(WebcamFrame, timestamp_ms) == 24);
+    /* webcam_calc_frame_size (exportada desde la v1) */
+    CHECK(webcam_calc_frame_size(WEBCAM_FMT_YUYV, 640, 480, 0) == 640u * 480u * 2u);
+    CHECK(webcam_calc_frame_size(WEBCAM_FMT_YUV420, 640, 480, 0) == 640u * 480u * 3u / 2u);
+    CHECK(webcam_calc_frame_size(WEBCAM_FMT_RGB24, 640, 480, 0) == 640u * 480u * 3u);
+    CHECK(webcam_calc_frame_size(WEBCAM_FMT_MJPEG, 640, 480, 12345) == 12345u);
 }
 
 static void test_enum_caps(void) {
@@ -49,7 +59,14 @@ static void test_enum_caps(void) {
     if (l) { CHECK(l[1].index == 1); CHECK(strstr(l[0].name, "Fake")); }
     webcam_free_list(l);
 
+    /* API original: solo formatos 0..4 (los bindings existentes no conocen NV12) */
     WebcamCapabilities *c = webcam_query_capabilities(0);
+    CHECK(c && c->format_count == 3 && c->max_width == 1280 && c->min_width == 640);
+    for (int i = 0; c && i < c->format_count; i++) CHECK((int)c->formats[i].format <= (int)WEBCAM_FMT_MJPEG);
+    webcam_free_capabilities(c);
+
+    /* Extendido: incluye NV12 */
+    c = webcam_query_capabilities_ex(0, WEBCAM_CAPS_EXTENDED);
     CHECK(c && c->format_count == 4 && c->max_width == 1280 && c->min_width == 640);
     if (c) {
         WebcamFormatInfo *b = webcam_find_best_format(c, 1280, 720, WEBCAM_FMT_YUYV);
@@ -59,6 +76,9 @@ static void test_enum_caps(void) {
         b = webcam_find_best_format(c, 1920, 1080, WEBCAM_FMT_YUV420);   /* formato manda sobre resolucion */
         CHECK(b && b->format == WEBCAM_FMT_YUV420);
     }
+    webcam_free_capabilities(c);
+    c = webcam_query_capabilities_ex(0, 0);                          /* sin flag = legacy */
+    CHECK(c && c->format_count == 3);
     webcam_free_capabilities(c);
     CHECK(webcam_query_capabilities(99) == NULL);
     CHECK(webcam_last_error() == WEBCAM_ERR_NO_DEVICE);
@@ -86,16 +106,16 @@ static void test_capture_native(void) {
     for (int i = 0; i < 5; i++) {
         WebcamFrame f;
         CHECK(webcam_capture(cam, &f) == WEBCAM_OK);
-        CHECK(f.size == 640 * 480 * 2 && f.stride == 640 * 2 && f.format == WEBCAM_FMT_YUYV);
+        CHECK(f.size == 640 * 480 * 2 && webcam_get_stride(cam) == 640 * 2 && f.format == WEBCAM_FMT_YUYV);
         CHECK(f.timestamp_ms > last);
         last = f.timestamp_ms;
         webcam_release_frame(cam);
     }
     WebcamFrame f; unsigned char *rgb = malloc(webcam_convert_size(640, 480, WEBCAM_FMT_RGB24));
     CHECK(webcam_capture(cam, &f) == 0 && rgb);
-    CHECK(webcam_convert_frame(&f, WEBCAM_FMT_RGB24, rgb, webcam_convert_size(640, 480, WEBCAM_FMT_RGB24)) == 0);
-    WebcamFrame o = { rgb, 640, 480, 640*480*3, WEBCAM_FMT_RGB24, 0, 640*3 };
-    check_quadrants(&o, 0);
+    CHECK(webcam_convert_frame(&f, webcam_get_stride(cam), WEBCAM_FMT_RGB24, rgb, webcam_convert_size(640, 480, WEBCAM_FMT_RGB24)) == 0);
+    WebcamFrame o = { rgb, 640, 480, 640*480*3, WEBCAM_FMT_RGB24, 0 };
+    check_quadrants(&o, 640 * 3, 0);
     free(rgb);
     webcam_close(cam);
 }
@@ -112,7 +132,7 @@ static void test_soft_conversion(void) {
         CHECK(webcam_get_format(cam) == cases[i].f);
         CHECK(webcam_capture(cam, &f) == WEBCAM_OK);
         CHECK(f.format == cases[i].f);
-        check_quadrants(&f, cases[i].bgr);
+        check_quadrants(&f, webcam_get_stride(cam), cases[i].bgr);
         webcam_close(cam);
     }
     /* Formatos planares nativos convertidos a mano */
@@ -124,9 +144,9 @@ static void test_soft_conversion(void) {
         WebcamFrame f; size_t n = webcam_convert_size(640, 480, WEBCAM_FMT_RGB24);
         unsigned char *rgb = malloc(n);
         CHECK(webcam_capture(cam, &f) == 0 && f.size == 640 * 480 * 3 / 2);
-        CHECK(webcam_convert_frame(&f, WEBCAM_FMT_RGB24, rgb, n) == 0);
-        WebcamFrame o = { rgb, 640, 480, (int)n, WEBCAM_FMT_RGB24, 0, 640 * 3 };
-        check_quadrants(&o, 0);
+        CHECK(webcam_convert_frame(&f, webcam_get_stride(cam), WEBCAM_FMT_RGB24, rgb, n) == 0);
+        WebcamFrame o = { rgb, 640, 480, (int)n, WEBCAM_FMT_RGB24, 0 };
+        check_quadrants(&o, 640 * 3, 0);
         free(rgb);
         webcam_close(cam);
     }
@@ -194,30 +214,32 @@ static void test_invalid(void) {
     CHECK(webcam_capture(NULL, &f) == WEBCAM_ERR_INVALID_ARG);
     webcam_close(NULL); webcam_release_frame(NULL);
     unsigned char buf[16];
-    CHECK(webcam_convert_frame(NULL, WEBCAM_FMT_RGB24, buf, sizeof buf) == WEBCAM_ERR_INVALID_ARG);
-    WebcamFrame y = { buf, 4, 2, 16, WEBCAM_FMT_YUYV, 0, 8 };
-    CHECK(webcam_convert_frame(&y, WEBCAM_FMT_YUYV, buf, sizeof buf) == WEBCAM_ERR_UNSUPPORTED); /* destino no RGB */
-    CHECK(webcam_convert_frame(&y, WEBCAM_FMT_RGB24, buf, 4) == WEBCAM_ERR_INVALID_ARG);           /* destino chico */
-    WebcamFrame odd = { buf, 3, 2, 16, WEBCAM_FMT_YUYV, 0, 8 };
+    CHECK(webcam_convert_frame(NULL, 0, WEBCAM_FMT_RGB24, buf, sizeof buf) == WEBCAM_ERR_INVALID_ARG);
+    WebcamFrame y = { buf, 4, 2, 16, WEBCAM_FMT_YUYV, 0 };
+    CHECK(webcam_convert_frame(&y, 8, WEBCAM_FMT_YUYV, buf, sizeof buf) == WEBCAM_ERR_UNSUPPORTED); /* destino no RGB */
+    CHECK(webcam_convert_frame(&y, 8, WEBCAM_FMT_RGB24, buf, 4) == WEBCAM_ERR_INVALID_ARG);           /* destino chico */
+    WebcamFrame odd = { buf, 3, 2, 16, WEBCAM_FMT_YUYV, 0 };
     unsigned char big[64];
-    CHECK(webcam_convert_frame(&odd, WEBCAM_FMT_RGB24, big, sizeof big) == WEBCAM_ERR_FORMAT);     /* ancho impar */
+    CHECK(webcam_convert_frame(&odd, 8, WEBCAM_FMT_RGB24, big, sizeof big) == WEBCAM_ERR_FORMAT);     /* ancho impar */
     CHECK(webcam_convert_size(0, 10, WEBCAM_FMT_RGB24) == 0);
     CHECK(webcam_convert_size(2, 2, WEBCAM_FMT_YUYV) == 0);
 }
 
 static void test_negative_stride(void) {
-    printf("stride negativo (bottom-up)\n");
-    /* Imagen BGR24 2x2 almacenada bottom-up: en memoria primero la fila inferior */
+    printf("stride negativo (bottom-up, data = primera fila en memoria)\n");
+    /* Imagen BGR24 2x2 bottom-up: en memoria primero la fila INFERIOR */
     unsigned char mem[12] = {
         /* fila inferior (azul, blanco) */ 255,0,0,  255,255,255,
         /* fila superior (rojo, verde)  */ 0,0,255,  0,255,0 };
-    WebcamFrame f = { mem + 6, 2, 2, 12, WEBCAM_FMT_BGR24, 0, -6 };   /* data = fila superior */
+    WebcamFrame f = { mem, 2, 2, 12, WEBCAM_FMT_BGR24, 0 };
     unsigned char out[12];
-    CHECK(webcam_convert_frame(&f, WEBCAM_FMT_RGB24, out, sizeof out) == 0);
-    /* top-down esperado: fila 0 = rojo, verde ; fila 1 = azul, blanco  */
-    /* (con stride negativo la fila 1 queda en data - 6 = inicio de mem) */
+    CHECK(webcam_convert_frame(&f, -6, WEBCAM_FMT_RGB24, out, sizeof out) == 0);
+    /* top-down esperado: fila 0 = rojo, verde ; fila 1 = azul, blanco */
     CHECK(px_is(out + 0, 255, 0, 0, 0) && px_is(out + 3, 0, 255, 0, 0));
     CHECK(px_is(out + 6, 0, 0, 255, 0) && px_is(out + 9, 255, 255, 255, 0));
+    /* Con stride positivo las mismas filas se leen tal cual estan en memoria */
+    CHECK(webcam_convert_frame(&f, 6, WEBCAM_FMT_RGB24, out, sizeof out) == 0);
+    CHECK(px_is(out + 0, 0, 0, 255, 0) && px_is(out + 9, 0, 255, 0, 0));
 }
 
 static void test_mjpeg(void) {
@@ -225,19 +247,19 @@ static void test_mjpeg(void) {
 #ifndef WEBCAM_TEST_MJPEG
     {   /* Decodificador desactivado en la compilacion: debe informar UNSUPPORTED */
         unsigned char o[64 * 48 * 3];
-        WebcamFrame f = { test_jpeg_full, TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_full, WEBCAM_FMT_MJPEG, 0, 0 };
-        CHECK(webcam_convert_frame(&f, WEBCAM_FMT_RGB24, o, sizeof o) == WEBCAM_ERR_UNSUPPORTED);
+        WebcamFrame f = { test_jpeg_full, TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_full, WEBCAM_FMT_MJPEG, 0 };
+        CHECK(webcam_convert_frame(&f, 0, WEBCAM_FMT_RGB24, o, sizeof o) == WEBCAM_ERR_UNSUPPORTED);
         return;
     }
 #endif
     size_t n = webcam_convert_size(TEST_JPEG_W, TEST_JPEG_H, WEBCAM_FMT_RGB24);
     unsigned char *a = malloc(n), *b = malloc(n);
-    WebcamFrame f1 = { test_jpeg_full,  TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_full,  WEBCAM_FMT_MJPEG, 0, 0 };
-    WebcamFrame f2 = { test_jpeg_nodht, TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_nodht, WEBCAM_FMT_MJPEG, 0, 0 };
+    WebcamFrame f1 = { test_jpeg_full,  TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_full,  WEBCAM_FMT_MJPEG, 0 };
+    WebcamFrame f2 = { test_jpeg_nodht, TEST_JPEG_W, TEST_JPEG_H, (int)sizeof test_jpeg_nodht, WEBCAM_FMT_MJPEG, 0 };
     CHECK(a && b);
     CHECK(sizeof test_jpeg_nodht < sizeof test_jpeg_full);
-    CHECK(webcam_convert_frame(&f1, WEBCAM_FMT_RGB24, a, n) == 0);
-    CHECK(webcam_convert_frame(&f2, WEBCAM_FMT_RGB24, b, n) == 0);   /* sin DHT: se inyectan las tablas */
+    CHECK(webcam_convert_frame(&f1, 0, WEBCAM_FMT_RGB24, a, n) == 0);
+    CHECK(webcam_convert_frame(&f2, 0, WEBCAM_FMT_RGB24, b, n) == 0);   /* sin DHT: se inyectan las tablas */
     CHECK(memcmp(a, b, n) == 0);
     /* Pixel (2,2): x*4%256 = 8, y*5 = 10, bloque (0,0) par -> azul 40 */
     const unsigned char *p = a + (2 * TEST_JPEG_W + 2) * 3;
@@ -245,12 +267,12 @@ static void test_mjpeg(void) {
 
     /* Dimensiones inconsistentes, basura y truncado: error, sin fallar */
     WebcamFrame bad = f1; bad.width = 32;
-    CHECK(webcam_convert_frame(&bad, WEBCAM_FMT_RGB24, a, n) == WEBCAM_ERR_FORMAT);
+    CHECK(webcam_convert_frame(&bad, 0, WEBCAM_FMT_RGB24, a, n) == WEBCAM_ERR_FORMAT);
     unsigned char junk[64]; memset(junk, 0xAB, sizeof junk);
-    WebcamFrame g = { junk, TEST_JPEG_W, TEST_JPEG_H, 64, WEBCAM_FMT_MJPEG, 0, 0 };
-    CHECK(webcam_convert_frame(&g, WEBCAM_FMT_RGB24, a, n) != 0);
+    WebcamFrame g = { junk, TEST_JPEG_W, TEST_JPEG_H, 64, WEBCAM_FMT_MJPEG, 0 };
+    CHECK(webcam_convert_frame(&g, 0, WEBCAM_FMT_RGB24, a, n) != 0);
     WebcamFrame t = f2; t.size = 40;
-    CHECK(webcam_convert_frame(&t, WEBCAM_FMT_RGB24, a, n) != 0);
+    CHECK(webcam_convert_frame(&t, 0, WEBCAM_FMT_RGB24, a, n) != 0);
     free(a); free(b);
 }
 

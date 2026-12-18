@@ -1,0 +1,16 @@
+webcam_calc_frame_size
+webcam_capture
+webcam_close
+webcam_find_best_format
+webcam_free_capabilities
+webcam_free_list
+webcam_get_actual_height
+webcam_get_actual_width
+webcam_get_format
+webcam_get_parameter
+webcam_list_devices
+webcam_open
+webcam_query_capabilities
+webcam_release_frame
+webcam_set_auto
+webcam_set_parameter

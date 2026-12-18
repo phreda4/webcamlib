@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(WebcamLib VERSION 2.0.0 LANGUAGES C)
+project(WebcamLib VERSION 1.1.0 LANGUAGES C)
 
 if(WIN32)
     enable_language(CXX)   # el backend de Media Foundation es C++
@@ -14,9 +14,18 @@ endif()
 
 option(WEBCAM_BUILD_EXAMPLES      "Compilar la app de ejemplo"                         ${_webcam_top})
 option(WEBCAM_BUILD_TESTS         "Compilar y registrar tests (backend simulado)"      ${_webcam_top})
-option(WEBCAM_ENABLE_MJPEG_DECODE "Incluir decodificador MJPEG (stb_image)"            ON)
+option(WEBCAM_ENABLE_MJPEG_DECODE "Incluir decodificador MJPEG (stb_image, ~+20 KB)"   OFF)
+option(WEBCAM_OPTIMIZE_SIZE       "Flags de tamano (gc-sections, ICF, strip en release)" ON)
+option(WEBCAM_STRIP               "Quitar simbolos de la libreria en configs no-Debug" ON)
+option(WEBCAM_STATIC_CRT          "MSVC: CRT estatico (/MT). OFF = /MD como la libreria original" OFF)
+option(WEBCAM_LEGACY_WIN_RGB      "Windows: RGB24/RGB32 con el orden nativo B,G,R de la libreria original" ON)
 option(WEBCAM_WARNINGS_AS_ERRORS  "Tratar warnings como errores"                       OFF)
 option(WEBCAM_SANITIZE            "Tests con AddressSanitizer + UBSan (GCC/Clang)"     OFF)
+
+# Por defecto, build pequeno (equivalente a lo que se distribuia)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE MinSizeRel CACHE STRING "Tipo de build" FORCE)
+endif()
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 17)
@@ -24,8 +33,8 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_VISIBILITY_PRESET hidden)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
-if(MSVC)
-    # CRT estatico: la DLL no depende del redistribuible de Visual C++
+if(MSVC AND WEBCAM_STATIC_CRT)
+    # CRT estatico: la DLL no depende del redistribuible de Visual C++ (pero pesa bastante mas)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
@@ -91,9 +100,28 @@ webcam_apply_defs(webcam)
 if(WIN32)
     # Solo para la DLL: el ejecutable debe ver dllimport, no dllexport
     target_compile_definitions(webcam PRIVATE BUILDING_DLL _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+    if(WEBCAM_LEGACY_WIN_RGB)
+        target_compile_definitions(webcam PRIVATE WEBCAM_LEGACY_WIN_RGB=1)
+    else()
+        target_compile_definitions(webcam PRIVATE WEBCAM_LEGACY_WIN_RGB=0)
+    endif()
     set_target_properties(webcam PROPERTIES PREFIX "")   # webcam.dll (sin "lib")
 elseif(NOT APPLE)
     target_link_options(webcam PRIVATE -Wl,--no-undefined)
+endif()
+
+# ── Tamano ──────────────────────────────────────────────────────────────────
+if(WEBCAM_OPTIMIZE_SIZE)
+    if(MSVC)
+        target_compile_options(webcam PRIVATE /Gy /Gw)
+        target_link_options(webcam PRIVATE /OPT:REF /OPT:ICF)
+    else()
+        target_compile_options(webcam PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(webcam PRIVATE -Wl,--gc-sections)
+        if(WEBCAM_STRIP)
+            target_link_options(webcam PRIVATE $<$<NOT:$<CONFIG:Debug>>:-s>)
+        endif()
+    endif()
 endif()
 
 # ── Ejemplo ─────────────────────────────────────────────────────────────────
@@ -134,6 +162,22 @@ if(WEBCAM_BUILD_TESTS)
         endforeach()
     endif()
     add_test(NAME webcam_tests COMMAND webcam_tests)
+
+    # Compatibilidad binaria con la v1 original (bindings externos como r3forth)
+    add_executable(webcam_abi_v1 tests/test_abi_v1.c)
+    target_link_libraries(webcam_abi_v1 PRIVATE webcam_fake)
+    target_include_directories(webcam_abi_v1 PRIVATE tests)
+    if(WEBCAM_SANITIZE AND NOT MSVC)
+        target_compile_options(webcam_abi_v1 PRIVATE -fsanitize=address,undefined -g)
+        target_link_options(webcam_abi_v1 PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME webcam_abi_v1 COMMAND webcam_abi_v1)
+
+    # Todos los simbolos exportados por la libreria original deben seguir exportandose
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME webcam_exports
+                 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_exports.sh $<TARGET_FILE:webcam>)
+    endif()
 endif()
 
 # ── Instalacion (usada por el workflow de CI para empaquetar) ───────────────

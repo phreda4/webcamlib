@@ -23,6 +23,13 @@
 
 #define MAX_BAD_FRAMES 8
 
+/* Compatibilidad con la libreria original: WEBCAM_FMT_RGB24/RGB32 se entregaban con el orden
+ * nativo de Media Foundation (B,G,R[,X], DIB). Poner 0 para obtener R,G,B canonico por
+ * conversion por software. */
+#ifndef WEBCAM_LEGACY_WIN_RGB
+#define WEBCAM_LEGACY_WIN_RGB 1
+#endif
+
 template <class T> static void SafeRelease(T **pp) {
     if (*pp) { (*pp)->Release(); *pp = NULL; }
 }
@@ -48,7 +55,9 @@ struct Webcam {
     WebcamPixelFormat format;          /* formato que ve el usuario */
     WebcamPixelFormat native_format;   /* formato que entrega MF */
     int native_stride;                 /* con signo; negativo = bottom-up */
+    int last_stride;                   /* stride del ultimo frame entregado */
     bool soft_convert;
+    WebcamPixelFormat conv_target;     /* destino de la conversion por software */
 
     IMFSample      *current_sample;
     IMFMediaBuffer *current_buffer;
@@ -95,10 +104,17 @@ static void wchar_to_utf8(const WCHAR *src, char *dst, int max_len) {
     dst[len] = '\0';
 }
 
-/* RGB24/RGB32 (orden R,G,B) no existen en MF: se obtienen por conversion */
+/* RGB24/RGB32 "R,G,B" canonico no existe en MF (sus tipos son B,G,R). Con la compatibilidad
+ * legacy, RGB24/RGB32 se piden directamente a MF y se entregan en su orden nativo. */
 static bool fmt_to_guid(WebcamPixelFormat f, GUID *g) {
     switch (f) {
+#if WEBCAM_LEGACY_WIN_RGB
+        case WEBCAM_FMT_RGB24:
+#endif
         case WEBCAM_FMT_BGR24:  *g = MFVideoFormat_RGB24; return true;   /* en memoria: B,G,R */
+#if WEBCAM_LEGACY_WIN_RGB
+        case WEBCAM_FMT_RGB32:
+#endif
         case WEBCAM_FMT_BGR32:  *g = MFVideoFormat_RGB32; return true;   /* en memoria: B,G,R,X */
         case WEBCAM_FMT_YUYV:   *g = MFVideoFormat_YUY2;  return true;
         case WEBCAM_FMT_YUV420: *g = MFVideoFormat_I420;  return true;
@@ -109,14 +125,38 @@ static bool fmt_to_guid(WebcamPixelFormat f, GUID *g) {
 }
 
 static bool guid_to_fmt(const GUID &s, WebcamPixelFormat *out) {
+#if WEBCAM_LEGACY_WIN_RGB
+    if      (IsEqualGUID(s, MFVideoFormat_RGB24)) *out = WEBCAM_FMT_RGB24;
+    else if (IsEqualGUID(s, MFVideoFormat_RGB32)) *out = WEBCAM_FMT_RGB32;
+#else
     if      (IsEqualGUID(s, MFVideoFormat_RGB24)) *out = WEBCAM_FMT_BGR24;
     else if (IsEqualGUID(s, MFVideoFormat_RGB32)) *out = WEBCAM_FMT_BGR32;
+#endif
     else if (IsEqualGUID(s, MFVideoFormat_YUY2))  *out = WEBCAM_FMT_YUYV;
     else if (IsEqualGUID(s, MFVideoFormat_I420))  *out = WEBCAM_FMT_YUV420;
     else if (IsEqualGUID(s, MFVideoFormat_NV12))  *out = WEBCAM_FMT_NV12;
     else if (IsEqualGUID(s, MFVideoFormat_MJPG))  *out = WEBCAM_FMT_MJPEG;
     else return false;
     return true;
+}
+
+/* 1 si ambos formatos tienen los mismos bytes en memoria en esta plataforma */
+static bool same_layout(WebcamPixelFormat a, WebcamPixelFormat b) {
+    if (a == b) return true;
+#if WEBCAM_LEGACY_WIN_RGB
+    if ((a == WEBCAM_FMT_RGB24 || a == WEBCAM_FMT_BGR24) && (b == WEBCAM_FMT_RGB24 || b == WEBCAM_FMT_BGR24)) return true;
+    if ((a == WEBCAM_FMT_RGB32 || a == WEBCAM_FMT_BGR32) && (b == WEBCAM_FMT_RGB32 || b == WEBCAM_FMT_BGR32)) return true;
+#endif
+    return false;
+}
+
+/* Destino de la conversion por software para el formato pedido */
+static WebcamPixelFormat soft_target(WebcamPixelFormat want) {
+#if WEBCAM_LEGACY_WIN_RGB
+    if (want == WEBCAM_FMT_RGB24) return WEBCAM_FMT_BGR24;   /* mismo orden que daria MF nativo */
+    if (want == WEBCAM_FMT_RGB32) return WEBCAM_FMT_BGR32;
+#endif
+    return want;
 }
 
 static int ratio_to_fps(IMFMediaType *t) {
@@ -190,7 +230,7 @@ static int activate_device(int index, IMFMediaSource **src) {
     return FAILED(hr) ? hr_to_err(hr) : WEBCAM_OK;
 }
 
-WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
+WebcamCapabilities* webcam_internal_query_capabilities(int device_index, int extended) {
     ComScope com;
     if (FAILED(MFStartup(MF_VERSION))) { webcam_internal_set_error(WEBCAM_ERR_IO); return NULL; }
 
@@ -221,6 +261,7 @@ WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
 
             GUID sub; UINT32 w = 0, h = 0; WebcamPixelFormat f;
             if (SUCCEEDED(t->GetGUID(MF_MT_SUBTYPE, &sub)) && guid_to_fmt(sub, &f) &&
+                (extended || f <= WEBCAM_FMT_MJPEG) &&     /* API original: formatos 0..4 */
                 SUCCEEDED(MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h))) {
                 int fps = ratio_to_fps(t);
                 bool dup = false;
@@ -300,7 +341,7 @@ static bool set_output_type(IMFSourceReader *r, WebcamPixelFormat cand, int w, i
             t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
             t->SetGUID(MF_MT_SUBTYPE, sub);
             MFSetAttributeSize(t, MF_MT_FRAME_SIZE, (UINT32)w, (UINT32)h);
-            if (cand == WEBCAM_FMT_BGR24 || cand == WEBCAM_FMT_BGR32) {
+            if (webcam_internal_is_rgb_family(cand)) {
                 /* Pedir filas top-down (stride positivo) al convertidor */
                 t->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)(w * webcam_internal_bpp(cand)));
                 ok = SUCCEEDED(r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, t));
@@ -361,8 +402,9 @@ static int negotiate_format(Webcam *cam, IMFSourceReader *r) {
             cam->actual_height = (int)h;
             cam->native_format = got;
             cam->native_stride = stride;
-            cam->soft_convert  = want_rgb && got != want;
-            cam->format        = cam->soft_convert ? want : got;
+            cam->soft_convert  = want_rgb && !same_layout(got, want);
+            cam->conv_target   = soft_target(want);
+            cam->format        = want_rgb ? want : got;
             done = true;
         }
         SafeRelease(&cur);
@@ -385,6 +427,7 @@ static void release_frame_internal(Webcam *cam) {
 
 static void cam_stop(Webcam *cam) {
     release_frame_internal(cam);
+    cam->last_stride = 0;
     SafeRelease(&cam->procAmp);
     SafeRelease(&cam->camControl);
     SafeRelease(&cam->reader);
@@ -419,7 +462,7 @@ static int cam_start(Webcam *cam) {
         rc = negotiate_format(cam, cam->reader);
     }
     if (rc == WEBCAM_OK && cam->soft_convert) {
-        cam->conv_size = webcam_convert_size(cam->actual_width, cam->actual_height, cam->format);
+        cam->conv_size = webcam_convert_size(cam->actual_width, cam->actual_height, cam->conv_target);
         cam->conv = (unsigned char*)malloc(cam->conv_size);
         if (!cam->conv) rc = WEBCAM_ERR_NOMEM;
     }
@@ -511,13 +554,16 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
         else           sample->ConvertToContiguousBuffer(&buf);
         if (!buf) { sample->Release(); return webcam_internal_set_error(WEBCAM_ERR_IO); }
 
-        /* Preferir Lock2D: devuelve puntero a la fila superior y pitch con signo */
+        /* Lock2D informa el pitch real. `data` se entrega SIEMPRE como la primera fila en
+         * memoria (igual que la libreria original); un pitch negativo marca imagen bottom-up. */
         IMF2DBuffer *b2 = NULL;
         BYTE *data = NULL; LONG pitch = 0; DWORD len = 0;
         bool locked = false;
         buf->QueryInterface(IID_PPV_ARGS(&b2));
         if (b2 && SUCCEEDED(b2->Lock2D(&data, &pitch))) {
             locked = true;
+            if (pitch < 0 && webcam_internal_bpp(cam->native_format))
+                data = data + (ptrdiff_t)pitch * (ptrdiff_t)(cam->actual_height - 1);   /* -> menor direccion */
         } else {
             SafeRelease(&b2);
             BYTE *p = NULL;
@@ -525,8 +571,6 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
                 locked = true;
                 pitch = cam->native_stride;
                 data = p;
-                if (pitch < 0 && webcam_internal_bpp(cam->native_format))
-                    data = p + (size_t)(-pitch) * (size_t)(cam->actual_height - 1);  /* fila superior al final */
             }
         }
         buf->GetCurrentLength(&len);
@@ -547,10 +591,9 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
         uint64_t ts = ts100ns > 0 ? (uint64_t)(ts100ns / 10000) : (uint64_t)GetTickCount64();
 
         if (cam->soft_convert) {
-            WebcamFrame in;
-            in.data = data; in.width = cam->actual_width; in.height = cam->actual_height;
-            in.size = (int)len; in.format = cam->native_format; in.timestamp_ms = ts; in.stride = (int)pitch;
-            int rc = webcam_convert_frame(&in, cam->format, cam->conv, cam->conv_size);
+            WebcamSrc in = { data, cam->actual_width, cam->actual_height, (int)len,
+                             cam->native_format, (int)pitch };
+            int rc = webcam_internal_convert(&in, cam->conv_target, cam->conv, cam->conv_size);
 
             if (b2) b2->Unlock2D(); else buf->Unlock();   /* ya copiado: liberar ahora */
             SafeRelease(&b2); buf->Release(); sample->Release();
@@ -558,17 +601,17 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
                 if (++bad >= MAX_BAD_FRAMES) return webcam_internal_set_error(rc);
                 continue;
             }
-            frame->data   = cam->conv;
-            frame->size   = (int)cam->conv_size;
-            frame->stride = cam->actual_width * webcam_internal_bpp(cam->format);
+            frame->data    = cam->conv;
+            frame->size    = (int)cam->conv_size;
+            cam->last_stride = cam->actual_width * webcam_internal_bpp(cam->conv_target);
         } else {
             cam->current_sample = sample;
             cam->current_buffer = buf;
             cam->current_2d     = b2;
             cam->locked         = true;
-            frame->data   = data;                    /* ZERO-COPY hasta release_frame */
-            frame->size   = (int)len;
-            frame->stride = (int)pitch;
+            frame->data    = data;                   /* ZERO-COPY hasta release_frame */
+            frame->size    = (int)len;
+            cam->last_stride = (int)pitch;
         }
         frame->width        = cam->actual_width;
         frame->height       = cam->actual_height;
@@ -580,6 +623,9 @@ WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
 
 /* ── Informacion ───────────────────────────────────────────────────────── */
 
+WEBCAM_API int webcam_get_stride(Webcam *cam) {
+    return cam ? (cam->last_stride ? cam->last_stride : cam->native_stride) : 0;
+}
 WEBCAM_API int webcam_get_actual_width(Webcam *cam)  { return cam ? cam->actual_width  : 0; }
 WEBCAM_API int webcam_get_actual_height(Webcam *cam) { return cam ? cam->actual_height : 0; }
 WEBCAM_API WebcamPixelFormat webcam_get_format(Webcam *cam) {

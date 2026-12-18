@@ -40,7 +40,7 @@ static const FakeRange k_ranges[N_PARAMS] = {
 struct Webcam {
     int index, req_w, req_h;
     WebcamPixelFormat req_format;
-    int w, h, stride;
+    int w, h, stride, last_stride;
     WebcamPixelFormat format, native;
     int soft;
     unsigned char *native_buf; size_t native_size;
@@ -67,21 +67,23 @@ WEBCAM_API WebcamInfo* webcam_list_devices(int *count) {
     return l;
 }
 
-WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int idx) {
+WebcamCapabilities* webcam_internal_query_capabilities(int idx, int extended) {
     if (idx < 0 || idx >= N_DEVICES) { webcam_internal_set_error(WEBCAM_ERR_NO_DEVICE); return NULL; }
     WebcamCapabilities *c = (WebcamCapabilities*)calloc(1, sizeof *c);
     WebcamFormatInfo *f = (WebcamFormatInfo*)malloc(sizeof(WebcamFormatInfo) * N_MODES);
     if (!c || !f) { free(c); free(f); return NULL; }
     c->min_width = c->min_height = 0x7FFFFFFF;
+    int n = 0;
     for (int i = 0; i < N_MODES; i++) {
-        f[i].format = k_modes[i].f; f[i].width = k_modes[i].w;
-        f[i].height = k_modes[i].h; f[i].fps = k_modes[i].fps;
+        if (!extended && k_modes[i].f > WEBCAM_FMT_MJPEG) continue;   /* API original: formatos 0..4 */
+        f[n].format = k_modes[i].f; f[n].width = k_modes[i].w;
+        f[n].height = k_modes[i].h; f[n].fps = k_modes[i].fps; n++;
         if (k_modes[i].w > c->max_width)  c->max_width  = k_modes[i].w;
         if (k_modes[i].h > c->max_height) c->max_height = k_modes[i].h;
         if (k_modes[i].w < c->min_width)  c->min_width  = k_modes[i].w;
         if (k_modes[i].h < c->min_height) c->min_height = k_modes[i].h;
     }
-    c->formats = f; c->format_count = N_MODES;
+    c->formats = f; c->format_count = n;
     return c;
 }
 
@@ -152,6 +154,7 @@ static int cam_start(Webcam *c) {
         if (!c->conv) { free_buffers(c); return WEBCAM_ERR_NOMEM; }
     }
     c->disconnected = 0;
+    c->last_stride = 0;
     return WEBCAM_OK;
 }
 
@@ -191,17 +194,18 @@ WEBCAM_API int webcam_capture(Webcam *c, WebcamFrame *fr) {
     c->clock_ms += 33;
     fr->width = c->w; fr->height = c->h; fr->format = c->format; fr->timestamp_ms = c->clock_ms;
     if (c->soft) {
-        WebcamFrame in = { c->native_buf, c->w, c->h, (int)c->native_size, c->native, c->clock_ms, c->stride };
-        int rc = webcam_convert_frame(&in, c->format, c->conv, c->conv_size);
+        WebcamSrc in = { c->native_buf, c->w, c->h, (int)c->native_size, c->native, c->stride };
+        int rc = webcam_internal_convert(&in, c->format, c->conv, c->conv_size);
         if (rc != WEBCAM_OK) return webcam_internal_set_error(rc);
         fr->data = c->conv; fr->size = (int)c->conv_size;
-        fr->stride = c->w * webcam_internal_bpp(c->format);
+        c->last_stride = c->w * webcam_internal_bpp(c->format);
     } else {
-        fr->data = c->native_buf; fr->size = (int)c->native_size; fr->stride = c->stride;
+        fr->data = c->native_buf; fr->size = (int)c->native_size; c->last_stride = c->stride;
     }
     return WEBCAM_OK;
 }
 
+WEBCAM_API int webcam_get_stride(Webcam *c) { return c ? (c->last_stride ? c->last_stride : c->stride) : 0; }
 WEBCAM_API int webcam_get_actual_width(Webcam *c)  { return c ? c->w : 0; }
 WEBCAM_API int webcam_get_actual_height(Webcam *c) { return c ? c->h : 0; }
 WEBCAM_API WebcamPixelFormat webcam_get_format(Webcam *c) { return c ? c->format : WEBCAM_FMT_YUYV; }

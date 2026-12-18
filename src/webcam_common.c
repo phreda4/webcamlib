@@ -4,7 +4,6 @@
 #include "webcam_internal.h"
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 
 #ifndef WEBCAM_VERSION_STRING
 #define WEBCAM_VERSION_STRING "2.0.0"
@@ -90,6 +89,27 @@ size_t webcam_internal_frame_size(WebcamPixelFormat f, int width, int height, in
     }
 }
 
+/* ── API heredada de la v1 ─────────────────────────────────────────────── */
+WEBCAM_API size_t webcam_calc_frame_size(WebcamPixelFormat format, int width, int height,
+                                         size_t bytesused) {
+    size_t pixels = (size_t)width * (size_t)height;
+    switch (format) {
+        case WEBCAM_FMT_RGB24: case WEBCAM_FMT_BGR24: return pixels * 3;
+        case WEBCAM_FMT_RGB32: case WEBCAM_FMT_BGR32: return pixels * 4;
+        case WEBCAM_FMT_YUYV:                          return pixels * 2;
+        case WEBCAM_FMT_YUV420: case WEBCAM_FMT_NV12:  return pixels * 3 / 2;
+        default:                                       return bytesused;   /* MJPEG */
+    }
+}
+
+WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
+    return webcam_internal_query_capabilities(device_index, 0);
+}
+
+WEBCAM_API WebcamCapabilities* webcam_query_capabilities_ex(int device_index, int flags) {
+    return webcam_internal_query_capabilities(device_index, (flags & WEBCAM_CAPS_EXTENDED) != 0);
+}
+
 /* ── Seleccion de formato ──────────────────────────────────────────────── */
 WEBCAM_API WebcamFormatInfo* webcam_find_best_format(
     WebcamCapabilities *caps, int preferred_width, int preferred_height,
@@ -141,19 +161,24 @@ static inline void put_px(unsigned char *d, WebcamPixelFormat o, int r, int g, i
     }
 }
 
+/* Fila `y` (contada desde arriba) del primer plano, segun el signo del stride. */
+static inline const unsigned char* row_ptr(const WebcamSrc *s, int y) {
+    if (s->stride < 0) return s->data + (size_t)(s->height - 1 - y) * (size_t)(-s->stride);
+    return s->data + (size_t)y * (size_t)s->stride;
+}
+
 WEBCAM_API size_t webcam_convert_size(int width, int height, WebcamPixelFormat out) {
     if (width <= 0 || height <= 0 || !webcam_internal_is_rgb_family(out)) return 0;
     return (size_t)width * (size_t)height * (size_t)webcam_internal_bpp(out);
 }
 
-static void convert_packed_rgb(const WebcamFrame *src, WebcamPixelFormat out,
-                               unsigned char *dst) {
+static void convert_packed_rgb(const WebcamSrc *src, WebcamPixelFormat out, unsigned char *dst) {
     int w = src->width, h = src->height;
     int sbpp = webcam_internal_bpp(src->format);
     int obpp = webcam_internal_bpp(out);
 
     for (int y = 0; y < h; y++) {
-        const unsigned char *s = src->data + (ptrdiff_t)y * src->stride;
+        const unsigned char *s = row_ptr(src, y);
         unsigned char *d = dst + (size_t)y * (size_t)w * (size_t)obpp;
 
         if (src->format == out) { memcpy(d, s, (size_t)w * (size_t)obpp); continue; }
@@ -170,10 +195,10 @@ static void convert_packed_rgb(const WebcamFrame *src, WebcamPixelFormat out,
     }
 }
 
-static void convert_yuyv(const WebcamFrame *src, WebcamPixelFormat out, unsigned char *dst) {
+static void convert_yuyv(const WebcamSrc *src, WebcamPixelFormat out, unsigned char *dst) {
     int w = src->width, h = src->height, obpp = webcam_internal_bpp(out);
     for (int y = 0; y < h; y++) {
-        const unsigned char *s = src->data + (ptrdiff_t)y * src->stride;
+        const unsigned char *s = row_ptr(src, y);
         unsigned char *d = dst + (size_t)y * (size_t)w * (size_t)obpp;
         for (int x = 0; x + 1 < w; x += 2, s += 4, d += 2 * obpp) {
             int r, g, b;
@@ -183,7 +208,7 @@ static void convert_yuyv(const WebcamFrame *src, WebcamPixelFormat out, unsigned
     }
 }
 
-static void convert_planar(const WebcamFrame *src, WebcamPixelFormat out, unsigned char *dst) {
+static void convert_planar(const WebcamSrc *src, WebcamPixelFormat out, unsigned char *dst) {
     int w = src->width, h = src->height, obpp = webcam_internal_bpp(out);
     int ys = abs(src->stride);
     const unsigned char *yp = src->data;
@@ -207,8 +232,8 @@ static void convert_planar(const WebcamFrame *src, WebcamPixelFormat out, unsign
     }
 }
 
-WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, WebcamPixelFormat out,
-                                    unsigned char *dst, size_t dst_size) {
+int webcam_internal_convert(const WebcamSrc *src, WebcamPixelFormat out,
+                            unsigned char *dst, size_t dst_size) {
     if (!src || !src->data || !dst || src->width <= 0 || src->height <= 0)
         return WEBCAM_ERR_INVALID_ARG;
     if (!webcam_internal_is_rgb_family(out)) return WEBCAM_ERR_UNSUPPORTED;
@@ -220,25 +245,23 @@ WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, WebcamPixelFormat ou
          src->format == WEBCAM_FMT_NV12) && ((src->width | src->height) & 1))
         return WEBCAM_ERR_FORMAT;
 
-    WebcamFrame tmp = *src;
-    if (!webcam_internal_is_rgb_family(src->format) && src->format != WEBCAM_FMT_MJPEG &&
-        tmp.stride == 0)
-        tmp.stride = webcam_internal_min_stride(src->format, src->width);
+    WebcamSrc t = *src;
+    if (t.stride == 0 && src->format != WEBCAM_FMT_MJPEG)
+        t.stride = webcam_internal_min_stride(src->format, src->width);
 
     switch (src->format) {
         case WEBCAM_FMT_RGB24: case WEBCAM_FMT_RGB32:
         case WEBCAM_FMT_BGR24: case WEBCAM_FMT_BGR32:
-            if (tmp.stride == 0) tmp.stride = webcam_internal_min_stride(src->format, src->width);
-            convert_packed_rgb(&tmp, out, dst);
+            convert_packed_rgb(&t, out, dst);
             return WEBCAM_OK;
 
         case WEBCAM_FMT_YUYV:
-            convert_yuyv(&tmp, out, dst);
+            convert_yuyv(&t, out, dst);
             return WEBCAM_OK;
 
         case WEBCAM_FMT_YUV420:
         case WEBCAM_FMT_NV12:
-            convert_planar(&tmp, out, dst);
+            convert_planar(&t, out, dst);
             return WEBCAM_OK;
 
         case WEBCAM_FMT_MJPEG: {
@@ -247,7 +270,7 @@ WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, WebcamPixelFormat ou
             unsigned char *rgba = webcam_internal_mjpeg_to_rgba(src->data, (size_t)src->size, &w, &h);
             if (!rgba) return WEBCAM_ERR_FORMAT;
             if (w != src->width || h != src->height) { free(rgba); return WEBCAM_ERR_FORMAT; }
-            WebcamFrame f = { rgba, w, h, w * h * 4, WEBCAM_FMT_RGB32, 0, w * 4 };
+            WebcamSrc f = { rgba, w, h, w * h * 4, WEBCAM_FMT_RGB32, w * 4 };
             convert_packed_rgb(&f, out, dst);
             free(rgba);
             return WEBCAM_OK;
@@ -257,7 +280,16 @@ WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, WebcamPixelFormat ou
     }
 }
 
+WEBCAM_API int webcam_convert_frame(const WebcamFrame *src, int stride, WebcamPixelFormat out,
+                                    unsigned char *dst, size_t dst_size) {
+    if (!src) return WEBCAM_ERR_INVALID_ARG;
+    WebcamSrc s = { src->data, src->width, src->height, src->size, src->format, stride };
+    return webcam_internal_convert(&s, out, dst, dst_size);
+}
+
 /* ── Parametros normalizados (sobre la API por plataforma) ─────────────── */
+static long round_to_long(double x) { return (long)(x < 0.0 ? x - 0.5 : x + 0.5); }
+
 WEBCAM_API int webcam_get_parameter_normalized(Webcam *cam, WebcamParameter param, double *value) {
     if (!value) return WEBCAM_ERR_INVALID_ARG;
     WebcamParamRange r;
@@ -280,8 +312,8 @@ WEBCAM_API int webcam_set_parameter_normalized(Webcam *cam, WebcamParameter para
     if (value > 1.0) value = 1.0;
 
     double raw = (double)r.min + value * (double)(r.max - r.min);
-    if (r.step > 1) raw = (double)r.min + floor((raw - (double)r.min) / (double)r.step + 0.5) * (double)r.step;
-    long v = (long)floor(raw + 0.5);
+    long v = round_to_long(raw);
+    if (r.step > 1) v = r.min + round_to_long((double)(v - r.min) / (double)r.step) * r.step;
     if (v < r.min) v = r.min;
     if (v > r.max) v = r.max;
     return webcam_set_parameter(cam, param, v);

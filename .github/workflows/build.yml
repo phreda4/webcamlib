@@ -17,8 +17,12 @@ concurrency:
 jobs:
   # ── Tests rapidos con backend simulado + sanitizers + analisis estatico ──
   test:
-    name: tests (linux, asan+ubsan)
+    name: tests (linux, asan+ubsan, mjpeg=${{ matrix.mjpeg }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mjpeg: ["OFF", "ON"]
     steps:
       - uses: actions/checkout@v4
       - name: Instalar herramientas
@@ -27,13 +31,10 @@ jobs:
         run: >
           cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug
           -DWEBCAM_SANITIZE=ON -DWEBCAM_WARNINGS_AS_ERRORS=ON
+          -DWEBCAM_ENABLE_MJPEG_DECODE=${{ matrix.mjpeg }}
       - run: cmake --build build-test
-      - run: ctest --test-dir build-test --output-on-failure
-      - name: Sin decodificador MJPEG
-        run: |
-          cmake -S . -B build-nomjpeg -G Ninja -DWEBCAM_ENABLE_MJPEG_DECODE=OFF -DWEBCAM_WARNINGS_AS_ERRORS=ON
-          cmake --build build-nomjpeg
-          ctest --test-dir build-nomjpeg --output-on-failure
+      - name: Tests (incluye compatibilidad ABI con la v1 original)
+        run: ctest --test-dir build-test --output-on-failure
       - name: cppcheck (informativo)
         continue-on-error: true
         run: >
@@ -57,23 +58,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configurar
-        run: cmake -S . -B build ${{ matrix.args }} -DCMAKE_BUILD_TYPE=Release
+      # Variante "lite" (por defecto): reemplazo directo de la libreria original, sin decodificador MJPEG
+      - name: Configurar (lite)
+        run: cmake -S . -B build ${{ matrix.args }} -DCMAKE_BUILD_TYPE=MinSizeRel
 
-      - name: Compilar
-        run: cmake --build build --config Release --parallel
+      - name: Compilar (lite)
+        run: cmake --build build --config MinSizeRel --parallel
 
-      - name: Tests (backend simulado)
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Tests (backend simulado + compatibilidad ABI v1)
+        run: ctest --test-dir build -C MinSizeRel --output-on-failure
 
-      - name: Instalar en carpeta de distribucion
-        run: cmake --install build --config Release --prefix dist
+      - name: Instalar (lite)
+        run: cmake --install build --config MinSizeRel --prefix dist
 
-      - name: Verificar simbolos exportados (Linux)
+      # Variante "mjpeg": agrega el decodificador MJPEG (~+17 KB)
+      - name: Compilar e instalar (mjpeg)
+        run: |
+          cmake -S . -B build-mjpeg ${{ matrix.args }} -DCMAKE_BUILD_TYPE=MinSizeRel -DWEBCAM_ENABLE_MJPEG_DECODE=ON -DWEBCAM_BUILD_EXAMPLES=OFF -DWEBCAM_BUILD_TESTS=OFF
+          cmake --build build-mjpeg --config MinSizeRel --parallel
+          cmake --install build-mjpeg --config MinSizeRel --prefix dist-mjpeg
+
+      - name: Verificar simbolos y tamano (Linux)
         if: runner.os == 'Linux'
         run: |
-          nm -D --defined-only dist/lib/libwebcam.so | grep -c " T webcam_"
+          sh tools/check_exports.sh dist/lib/libwebcam.so
           readelf -d dist/lib/libwebcam.so | grep -E "SONAME|NEEDED"
+          ls -l dist/lib/libwebcam.so.* dist-mjpeg/lib/libwebcam.so.* | awk '{print $5, $9}'
 
       - name: Entorno MSVC (Windows)
         if: runner.os == 'Windows'
@@ -81,23 +91,28 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
 
-      - name: Verificar simbolos exportados (Windows)
+      - name: Verificar simbolos y tamano (Windows)
         if: runner.os == 'Windows'
         shell: cmd
         run: |
           dumpbin /exports dist\bin\webcam.dll
           dumpbin /dependents dist\bin\webcam.dll
+          dir dist\bin\webcam.dll dist-mjpeg\bin\webcam.dll
 
       - name: Empaquetar
         shell: bash
         run: |
-          mkdir -p package
+          mkdir -p package/mjpeg
           cp -a dist/include package/
           if [ "$RUNNER_OS" = "Windows" ]; then
             cp dist/bin/webcam.dll package/
             cp dist/lib/webcam.lib package/
+            cp dist-mjpeg/bin/webcam.dll package/mjpeg/
+            cp dist-mjpeg/lib/webcam.lib package/mjpeg/
           else
-            cp -a dist/lib/libwebcam.so* package/
+            # copiar el archivo REAL con el nombre sin version (sin symlinks): libwebcam.so
+            cp -L dist/lib/libwebcam.so package/libwebcam.so
+            cp -L dist-mjpeg/lib/libwebcam.so package/mjpeg/libwebcam.so
             cp dist/lib/pkgconfig/webcam.pc package/
           fi
           cp README.md CHANGELOG.md package/

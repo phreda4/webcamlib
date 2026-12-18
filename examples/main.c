@@ -5,12 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-static int save_ppm(const char *path, const WebcamFrame *f) {
+static int save_ppm(const char *path, const WebcamFrame *f, int stride) {
     size_t n = webcam_convert_size(f->width, f->height, WEBCAM_FMT_RGB24);
     unsigned char *rgb = (unsigned char*)malloc(n);
     if (!rgb) return WEBCAM_ERR_NOMEM;
 
-    int rc = webcam_convert_frame(f, WEBCAM_FMT_RGB24, rgb, n);   /* YUYV/NV12/MJPEG -> RGB */
+    int rc = webcam_convert_frame(f, stride, WEBCAM_FMT_RGB24, rgb, n);   /* YUYV/NV12/MJPEG -> RGB */
     if (rc == WEBCAM_OK) {
         FILE *fp = fopen(path, "wb");
         if (fp) {
@@ -67,9 +67,9 @@ int main(void) {
             fprintf(stderr, "Error de captura: %s\n", webcam_strerror(rc));
             continue;
         }
-        printf("Frame %d: %d bytes, stride %d, t=%llu ms\n", i, frame.size, frame.stride,
+        printf("Frame %d: %d bytes, stride %d, t=%llu ms\n", i, frame.size, webcam_get_stride(cam),
                (unsigned long long)frame.timestamp_ms);
-        if (!saved && save_ppm("frame0.ppm", &frame) == WEBCAM_OK) { saved = 1; puts("  -> frame0.ppm"); }
+        if (!saved && save_ppm("frame0.ppm", &frame, webcam_get_stride(cam)) == WEBCAM_OK) { saved = 1; puts("  -> frame0.ppm"); }
         webcam_release_frame(cam);   /* devolver el buffer al driver */
     }
 
