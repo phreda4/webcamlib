@@ -1,45 +1,78 @@
+// ============================================================================
+// demo_app - lista camaras, negocia el mejor formato, captura y guarda frame0.ppm
+// ============================================================================
 #include "webcam.h"
 #include <stdio.h>
 #include <stdlib.h>
 
-void my_logger(const char* msg) {
-    printf("[LIB LOG]: %s\n", msg);
+static int save_ppm(const char *path, const WebcamFrame *f) {
+    size_t n = webcam_convert_size(f->width, f->height, WEBCAM_FMT_RGB24);
+    unsigned char *rgb = (unsigned char*)malloc(n);
+    if (!rgb) return WEBCAM_ERR_NOMEM;
+
+    int rc = webcam_convert_frame(f, WEBCAM_FMT_RGB24, rgb, n);   /* YUYV/NV12/MJPEG -> RGB */
+    if (rc == WEBCAM_OK) {
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fprintf(fp, "P6\n%d %d\n255\n", f->width, f->height);
+            fwrite(rgb, 1, n, fp);
+            fclose(fp);
+        } else rc = WEBCAM_ERR_IO;
+    }
+    free(rgb);
+    return rc;
 }
 
-int main() {
-    webcam_set_logger(my_logger);
-    
+int main(void) {
+    printf("webcam %s (API %d)\n", webcam_version_string(), webcam_api_version());
+
     int count = 0;
-    WebcamInfo* list = webcam_list_devices(&count);
+    WebcamInfo *list = webcam_list_devices(&count);
     printf("Camaras encontradas: %d\n", count);
-    
     if (count == 0) return 1;
-    
-    for(int i=0; i<count; i++) printf("ID: %d - %s\n", list[i].index, list[i].name);
-    
+    for (int i = 0; i < count; i++) printf("  [%d] %s (%s)\n", list[i].index, list[i].name, list[i].path);
     int idx = list[0].index;
     webcam_free_list(list);
 
-    // Intentar abrir
-    Webcam *cam = webcam_open(640, 480, idx, WEBCAM_FMT_RGB24);
-    if (!cam) return 1;
-    
-    printf("Camara abierta. Resolucion real: %dx%d\n", 
-            webcam_get_actual_width(cam), webcam_get_actual_height(cam));
-
-    WebcamFrame frame;
-    frame.data = malloc(1920 * 1080 * 3); // Reserva suficiente
-
-    for(int i=0; i<10; i++) {
-        int res = webcam_capture(cam, &frame);
-        if (res == 0) {
-            printf("Frame %d OK. Size: %d bytes. Time: %lu ms\n", i, frame.size, frame.timestamp_ms);
-        } else {
-            printf("Error captura: %d\n", res);
-        }
+    /* Elegir el mejor modo cercano a 1280x720 */
+    int w = 640, h = 480;
+    WebcamPixelFormat fmt = WEBCAM_FMT_YUYV;
+    WebcamCapabilities *caps = webcam_query_capabilities(idx);
+    if (caps) {
+        WebcamFormatInfo *best = webcam_find_best_format(caps, 1280, 720, WEBCAM_FMT_YUYV);
+        if (best) { w = best->width; h = best->height; fmt = best->format; }
+        printf("Modo elegido: %dx%d formato %d (%d modos disponibles)\n", w, h, (int)fmt, caps->format_count);
+        webcam_free_capabilities(caps);
     }
 
-    free(frame.data);
+    Webcam *cam = webcam_open(w, h, idx, fmt);
+    if (!cam) {
+        fprintf(stderr, "No se pudo abrir: %s\n", webcam_strerror(webcam_last_error()));
+        return 1;
+    }
+    printf("Camara abierta: %dx%d, formato %d\n", webcam_get_actual_width(cam),
+           webcam_get_actual_height(cam), (int)webcam_get_format(cam));
+
+    int saved = 0;
+    for (int i = 0; i < 10; i++) {
+        WebcamFrame frame;
+        int rc = webcam_capture(cam, &frame);
+
+        if (rc == WEBCAM_ERR_DISCONNECTED) {            /* cable desconectado: reintentar */
+            fprintf(stderr, "Camara desconectada, reabriendo...\n");
+            if (webcam_reopen(cam) != WEBCAM_OK) break;
+            continue;
+        }
+        if (rc != WEBCAM_OK) {
+            fprintf(stderr, "Error de captura: %s\n", webcam_strerror(rc));
+            continue;
+        }
+        printf("Frame %d: %d bytes, stride %d, t=%llu ms\n", i, frame.size, frame.stride,
+               (unsigned long long)frame.timestamp_ms);
+        if (!saved && save_ppm("frame0.ppm", &frame) == WEBCAM_OK) { saved = 1; puts("  -> frame0.ppm"); }
+        webcam_release_frame(cam);   /* devolver el buffer al driver */
+    }
+
     webcam_close(cam);
     return 0;
 }

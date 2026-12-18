@@ -1,14 +1,18 @@
 // ============================================================================
-// webcam_win.cpp - Windows Implementation with Zero-Copy
+// webcam_win.cpp - Backend Windows (Media Foundation)
 // ============================================================================
 #ifdef _WIN32
 
-#include "webcam.h"
+#include "webcam_internal.h"
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <mferror.h>
 #include <strmif.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 
 #pragma comment(lib, "mf.lib")
 #pragma comment(lib, "mfplat.lib")
@@ -17,462 +21,659 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "strmiids.lib")
 
-template <class T> static void SafeRelease(T **ppT) {
-    if (*ppT) { (*ppT)->Release(); *ppT = NULL; }
+#define MAX_BAD_FRAMES 8
+
+template <class T> static void SafeRelease(T **pp) {
+    if (*pp) { (*pp)->Release(); *pp = NULL; }
 }
+
+/* COM balanceado dentro de cada llamada (los objetos MF son agiles: siguen validos). */
+struct ComScope {
+    bool inited;
+    ComScope() { inited = SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)); }
+    ~ComScope() { if (inited) CoUninitialize(); }
+};
 
 struct Webcam {
     IMFSourceReader  *reader;
     IAMVideoProcAmp  *procAmp;
     IAMCameraControl *camControl;
-    int               actual_width;
-    int               actual_height;
-    WebcamPixelFormat format;
-    IMFSample        *current_sample;
-    IMFMediaBuffer   *current_buffer;
+    bool              mf_started;
+
+    int device_index;
+    int req_width, req_height;
+    WebcamPixelFormat req_format;
+
+    int actual_width, actual_height;
+    WebcamPixelFormat format;          /* formato que ve el usuario */
+    WebcamPixelFormat native_format;   /* formato que entrega MF */
+    int native_stride;                 /* con signo; negativo = bottom-up */
+    bool soft_convert;
+
+    IMFSample      *current_sample;
+    IMFMediaBuffer *current_buffer;
+    IMF2DBuffer    *current_2d;
+    bool            locked;
+
+    unsigned char *conv;
+    size_t         conv_size;
+    int            timeout_ms;
 };
 
-extern "C" {
+/* ── Helpers ───────────────────────────────────────────────────────────── */
 
-/* Definido en webcam_common.c */
-extern size_t webcam_calc_frame_size(WebcamPixelFormat format,
-                                      int width, int height,
-                                      size_t bytesused);
-
-/* ── Helpers internos ───────────────────────────────────────────────────── */
-
-static void wchar_to_char(const WCHAR *src, char *dst, int max_len) {
-    if (!src || !dst) return;
-    WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, max_len, NULL, NULL);
+static int hr_to_err(HRESULT hr) {
+    if (hr == E_ACCESSDENIED || hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) ||
+        hr == HRESULT_FROM_WIN32(ERROR_BUSY)) return WEBCAM_ERR_BUSY;
+    if (hr == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED) ||
+        hr == HRESULT_FROM_WIN32(ERROR_DEVICE_REMOVED) ||
+        hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+#ifdef MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED
+        || hr == MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED
+#endif
+        ) return WEBCAM_ERR_DISCONNECTED;
+    if (hr == E_OUTOFMEMORY)  return WEBCAM_ERR_NOMEM;
+    if (hr == E_INVALIDARG || hr == E_NOTIMPL || hr == MF_E_INVALIDMEDIATYPE ||
+        hr == MF_E_INVALIDREQUEST) return WEBCAM_ERR_UNSUPPORTED;
+    return WEBCAM_ERR_IO;
 }
 
-/*
- * webcam_format_to_mf_guid
- * ------------------------
- * Elimina los switch duplicados que había en webcam_open original.
- */
-static GUID webcam_format_to_mf_guid(WebcamPixelFormat format) {
-    switch (format) {
-        case WEBCAM_FMT_RGB24:  return MFVideoFormat_RGB24;
-        case WEBCAM_FMT_RGB32:  return MFVideoFormat_RGB32;
-        case WEBCAM_FMT_YUYV:   return MFVideoFormat_YUY2;
-        case WEBCAM_FMT_YUV420: return MFVideoFormat_I420;
-        case WEBCAM_FMT_MJPEG:  return MFVideoFormat_MJPG;
-        default:                return MFVideoFormat_YUY2;
+/* Copia UTF-8 truncando en limite de caracter y siempre terminando en NUL */
+static void wchar_to_utf8(const WCHAR *src, char *dst, int max_len) {
+    if (!dst || max_len <= 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    char tmp[1024];
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, tmp, (int)sizeof tmp, NULL, NULL);
+    if (n <= 0) tmp[0] = '\0', n = 1;
+    int len = n - 1;                       /* sin NUL */
+    if (len > max_len - 1) {
+        len = max_len - 1;
+        while (len > 0 && (((unsigned char)tmp[len]) & 0xC0) == 0x80) len--;   /* no partir UTF-8 */
+    }
+    memcpy(dst, tmp, (size_t)len);
+    dst[len] = '\0';
+}
+
+/* RGB24/RGB32 (orden R,G,B) no existen en MF: se obtienen por conversion */
+static bool fmt_to_guid(WebcamPixelFormat f, GUID *g) {
+    switch (f) {
+        case WEBCAM_FMT_BGR24:  *g = MFVideoFormat_RGB24; return true;   /* en memoria: B,G,R */
+        case WEBCAM_FMT_BGR32:  *g = MFVideoFormat_RGB32; return true;   /* en memoria: B,G,R,X */
+        case WEBCAM_FMT_YUYV:   *g = MFVideoFormat_YUY2;  return true;
+        case WEBCAM_FMT_YUV420: *g = MFVideoFormat_I420;  return true;
+        case WEBCAM_FMT_NV12:   *g = MFVideoFormat_NV12;  return true;
+        case WEBCAM_FMT_MJPEG:  *g = MFVideoFormat_MJPG;  return true;
+        default:                return false;
     }
 }
 
-/*
- * mf_guid_to_webcam_format
- * ------------------------
- * Convierte un GUID de subtype MF a WebcamPixelFormat.
- * Devuelve 0 si no es reconocido.
- */
-static int mf_guid_to_webcam_format(const GUID &subtype, WebcamPixelFormat *out) {
-    if      (IsEqualGUID(subtype, MFVideoFormat_RGB24)) { *out = WEBCAM_FMT_RGB24;  return 1; }
-    else if (IsEqualGUID(subtype, MFVideoFormat_RGB32)) { *out = WEBCAM_FMT_RGB32;  return 1; }
-    else if (IsEqualGUID(subtype, MFVideoFormat_YUY2))  { *out = WEBCAM_FMT_YUYV;   return 1; }
-    else if (IsEqualGUID(subtype, MFVideoFormat_I420))  { *out = WEBCAM_FMT_YUV420; return 1; }
-    else if (IsEqualGUID(subtype, MFVideoFormat_MJPG))  { *out = WEBCAM_FMT_MJPEG;  return 1; }
-    return 0;
+static bool guid_to_fmt(const GUID &s, WebcamPixelFormat *out) {
+    if      (IsEqualGUID(s, MFVideoFormat_RGB24)) *out = WEBCAM_FMT_BGR24;
+    else if (IsEqualGUID(s, MFVideoFormat_RGB32)) *out = WEBCAM_FMT_BGR32;
+    else if (IsEqualGUID(s, MFVideoFormat_YUY2))  *out = WEBCAM_FMT_YUYV;
+    else if (IsEqualGUID(s, MFVideoFormat_I420))  *out = WEBCAM_FMT_YUV420;
+    else if (IsEqualGUID(s, MFVideoFormat_NV12))  *out = WEBCAM_FMT_NV12;
+    else if (IsEqualGUID(s, MFVideoFormat_MJPG))  *out = WEBCAM_FMT_MJPEG;
+    else return false;
+    return true;
 }
 
-/*
- * enum_devices_internal
- * ---------------------
- * Encapsula la enumeración repetida de devices MF.
- * El caller es responsable de liberar ppDevices con CoTaskMemFree
- * y cada elemento con SafeRelease.
- */
-static HRESULT enum_devices_internal(IMFActivate ***ppDevices, UINT32 *count) {
-    IMFAttributes *pConfig = NULL;
-    HRESULT hr = MFCreateAttributes(&pConfig, 1);
-    if (FAILED(hr)) return hr;
+static int ratio_to_fps(IMFMediaType *t) {
+    UINT32 n = 0, d = 1;
+    if (FAILED(MFGetAttributeRatio(t, MF_MT_FRAME_RATE, &n, &d)) || n == 0 || d == 0) return 30;
+    return (int)((n + d / 2) / d);
+}
 
-    pConfig->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-    hr = MFEnumDeviceSources(pConfig, ppDevices, count);
-    pConfig->Release();
+static HRESULT enum_devices(IMFActivate ***pp, UINT32 *count) {
+    IMFAttributes *cfg = NULL;
+    HRESULT hr = MFCreateAttributes(&cfg, 1);
+    if (FAILED(hr)) return hr;
+    cfg->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
+    hr = MFEnumDeviceSources(cfg, pp, count);
+    cfg->Release();
     return hr;
 }
 
-/* ── API ────────────────────────────────────────────────────────────────── */
+static void free_devices(IMFActivate **devs, UINT32 count) {
+    for (UINT32 i = 0; i < count; i++) SafeRelease(&devs[i]);
+    CoTaskMemFree(devs);
+}
+
+extern "C" {
+
+/* ── Enumeracion ───────────────────────────────────────────────────────── */
 
 WEBCAM_API WebcamInfo* webcam_list_devices(int *count) {
+    if (!count) { webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG); return NULL; }
     *count = 0;
 
-    /* MFStartup/MFShutdown balanceados dentro de esta función */
-    if (FAILED(MFStartup(MF_VERSION))) return NULL;
+    ComScope com;
+    if (FAILED(MFStartup(MF_VERSION))) { webcam_internal_set_error(WEBCAM_ERR_IO); return NULL; }
 
-    IMFActivate **ppDevices = NULL;
-    UINT32 dev_count = 0;
+    IMFActivate **devs = NULL;
+    UINT32 n = 0;
+    WebcamInfo *list = NULL;
 
-    if (FAILED(enum_devices_internal(&ppDevices, &dev_count)) || dev_count == 0) {
-        CoTaskMemFree(ppDevices);
-        MFShutdown();
-        return NULL;
+    if (SUCCEEDED(enum_devices(&devs, &n)) && n > 0) {
+        list = (WebcamInfo*)calloc(n, sizeof(WebcamInfo));
+        if (list) {
+            for (UINT32 i = 0; i < n; i++) {
+                WCHAR *name = NULL, *sym = NULL;
+                list[i].index = (int)i;
+                devs[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, NULL);
+                devs[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &sym, NULL);
+                wchar_to_utf8(name, list[i].name, (int)sizeof list[i].name);
+                wchar_to_utf8(sym,  list[i].path, (int)sizeof list[i].path);
+                if (name) CoTaskMemFree(name);
+                if (sym)  CoTaskMemFree(sym);
+            }
+            *count = (int)n;
+        } else webcam_internal_set_error(WEBCAM_ERR_NOMEM);
     }
-
-    WebcamInfo *list = (WebcamInfo*)calloc(dev_count, sizeof(WebcamInfo));
-    if (!list) {
-        for (UINT32 i = 0; i < dev_count; i++) SafeRelease(&ppDevices[i]);
-        CoTaskMemFree(ppDevices);
-        MFShutdown();
-        return NULL;
-    }
-
-    *count = (int)dev_count;
-
-    for (UINT32 i = 0; i < dev_count; i++) {
-        list[i].index = i;
-        WCHAR *name = NULL, *sym = NULL;
-
-        ppDevices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-                                          &name, NULL);
-        ppDevices[i]->GetAllocatedString(
-            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &sym, NULL);
-
-        if (name) { wchar_to_char(name, list[i].name, 128); CoTaskMemFree(name); }
-        if (sym)  { wchar_to_char(sym,  list[i].path, 256); CoTaskMemFree(sym);  }
-
-        SafeRelease(&ppDevices[i]);
-    }
-    CoTaskMemFree(ppDevices);
-
+    if (devs) free_devices(devs, n);
     MFShutdown();
     return list;
 }
 
+/* ── Capacidades ───────────────────────────────────────────────────────── */
+
+/* Activa el dispositivo `index`. El caller libera *src. */
+static int activate_device(int index, IMFMediaSource **src) {
+    IMFActivate **devs = NULL;
+    UINT32 n = 0;
+    HRESULT hr = enum_devices(&devs, &n);
+    if (FAILED(hr)) return WEBCAM_ERR_IO;
+    if (index < 0 || (UINT32)index >= n) { free_devices(devs, n); return WEBCAM_ERR_NO_DEVICE; }
+    hr = devs[index]->ActivateObject(IID_PPV_ARGS(src));
+    free_devices(devs, n);
+    return FAILED(hr) ? hr_to_err(hr) : WEBCAM_OK;
+}
+
 WEBCAM_API WebcamCapabilities* webcam_query_capabilities(int device_index) {
-    if (FAILED(MFStartup(MF_VERSION))) return NULL;
+    ComScope com;
+    if (FAILED(MFStartup(MF_VERSION))) { webcam_internal_set_error(WEBCAM_ERR_IO); return NULL; }
 
-    IMFActivate **ppDevices = NULL;
-    UINT32 count = 0;
+    IMFMediaSource  *src = NULL;
+    IMFSourceReader *reader = NULL;
+    WebcamCapabilities *caps = NULL;
+    WebcamFormatInfo *fmts = NULL;
+    int count = 0, cap = 0, rc = activate_device(device_index, &src);
 
-    if (FAILED(enum_devices_internal(&ppDevices, &count)) ||
-        device_index >= (int)count) {
-        for (UINT32 i = 0; i < count; i++) SafeRelease(&ppDevices[i]);
-        CoTaskMemFree(ppDevices);
-        MFShutdown();
-        return NULL;
+    if (rc == WEBCAM_OK) {
+        IMFAttributes *attr = NULL;
+        MFCreateAttributes(&attr, 1);
+        if (attr) attr->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
+        HRESULT hr = MFCreateSourceReaderFromMediaSource(src, attr, &reader);
+        SafeRelease(&attr);
+        if (FAILED(hr)) rc = hr_to_err(hr);
     }
 
-    IMFMediaSource *pSource = NULL;
-    HRESULT hr = ppDevices[device_index]->ActivateObject(IID_PPV_ARGS(&pSource));
-    for (UINT32 i = 0; i < count; i++) SafeRelease(&ppDevices[i]);
-    CoTaskMemFree(ppDevices);
+    if (rc == WEBCAM_OK) {
+        caps = (WebcamCapabilities*)calloc(1, sizeof *caps);
+        if (!caps) rc = WEBCAM_ERR_NOMEM;
+    }
+    if (rc == WEBCAM_OK) {
+        caps->min_width = caps->min_height = INT_MAX;
+        for (DWORD i = 0; ; i++) {
+            IMFMediaType *t = NULL;
+            if (FAILED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &t))) break;
 
-    if (FAILED(hr)) { MFShutdown(); return NULL; }
-
-    IMFSourceReader *pReader = NULL;
-    hr = MFCreateSourceReaderFromMediaSource(pSource, NULL, &pReader);
-    SafeRelease(&pSource);
-    if (FAILED(hr)) { MFShutdown(); return NULL; }
-
-    /* BUG FIX: null checks después de malloc */
-    WebcamCapabilities *caps = (WebcamCapabilities*)calloc(1, sizeof(WebcamCapabilities));
-    if (!caps) { SafeRelease(&pReader); MFShutdown(); return NULL; }
-
-    WebcamFormatInfo *formats = (WebcamFormatInfo*)malloc(100 * sizeof(WebcamFormatInfo));
-    if (!formats) { free(caps); SafeRelease(&pReader); MFShutdown(); return NULL; }
-
-    int format_count = 0;
-    caps->min_width  = 99999;
-    caps->min_height = 99999;
-
-    for (DWORD dwIndex = 0; ; dwIndex++) {
-        IMFMediaType *pType = NULL;
-        if (FAILED(pReader->GetNativeMediaType(
-                MF_SOURCE_READER_FIRST_VIDEO_STREAM, dwIndex, &pType))) break;
-
-        GUID subtype;
-        UINT32 w = 0, h = 0;
-
-        if (SUCCEEDED(pType->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
-            SUCCEEDED(MFGetAttributeSize(pType, MF_MT_FRAME_SIZE, &w, &h)) &&
-            format_count < 100) {
-
-            WebcamPixelFormat fmt;
-            if (mf_guid_to_webcam_format(subtype, &fmt)) {
-                /* FPS real desde el media type */
-                UINT32 fps_num = 0, fps_den = 1;
-                MFGetAttributeRatio(pType, MF_MT_FRAME_RATE, &fps_num, &fps_den);
-                int fps = (fps_den > 0 && fps_num > 0) ? (int)(fps_num / fps_den) : 30;
-
-                formats[format_count].format = fmt;
-                formats[format_count].width  = w;
-                formats[format_count].height = h;
-                formats[format_count].fps    = fps;
-
-                if (w > (UINT32)caps->max_width)  caps->max_width  = w;
-                if (h > (UINT32)caps->max_height) caps->max_height = h;
-                if (w < (UINT32)caps->min_width)  caps->min_width  = w;
-                if (h < (UINT32)caps->min_height) caps->min_height = h;
-
-                format_count++;
+            GUID sub; UINT32 w = 0, h = 0; WebcamPixelFormat f;
+            if (SUCCEEDED(t->GetGUID(MF_MT_SUBTYPE, &sub)) && guid_to_fmt(sub, &f) &&
+                SUCCEEDED(MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &w, &h))) {
+                int fps = ratio_to_fps(t);
+                bool dup = false;
+                for (int k = 0; k < count && !dup; k++)
+                    dup = fmts[k].format == f && fmts[k].width == (int)w &&
+                          fmts[k].height == (int)h && fmts[k].fps == fps;
+                if (!dup) {
+                    if (count == cap) {
+                        int nc = cap ? cap * 2 : 32;
+                        WebcamFormatInfo *nf = (WebcamFormatInfo*)realloc(fmts, (size_t)nc * sizeof *fmts);
+                        if (!nf) { SafeRelease(&t); rc = WEBCAM_ERR_NOMEM; break; }
+                        fmts = nf; cap = nc;
+                    }
+                    fmts[count].format = f; fmts[count].width = (int)w;
+                    fmts[count].height = (int)h; fmts[count].fps = fps;
+                    count++;
+                    if ((int)w > caps->max_width)  caps->max_width  = (int)w;
+                    if ((int)h > caps->max_height) caps->max_height = (int)h;
+                    if ((int)w < caps->min_width)  caps->min_width  = (int)w;
+                    if ((int)h < caps->min_height) caps->min_height = (int)h;
+                }
             }
+            SafeRelease(&t);
         }
-        SafeRelease(&pType);
+        if (rc == WEBCAM_OK && count == 0) rc = WEBCAM_ERR_FORMAT;
     }
 
-    SafeRelease(&pReader);
+    SafeRelease(&reader);
+    SafeRelease(&src);
     MFShutdown();
 
-    /* BUG FIX: liberar formats si no se encontró nada (era memory leak) */
-    if (format_count == 0) {
-        free(formats);
-        free(caps);
+    if (rc != WEBCAM_OK) {
+        free(fmts); free(caps);
+        webcam_internal_set_error(rc);
         return NULL;
     }
-
-    caps->formats      = (WebcamFormatInfo*)realloc(formats,
-                            format_count * sizeof(WebcamFormatInfo));
-    caps->format_count = format_count;
+    caps->formats = fmts;
+    caps->format_count = count;
     return caps;
 }
 
-WEBCAM_API Webcam* webcam_open(int width, int height, int device_index,
-                               WebcamPixelFormat format) {
-    /* MFStartup aquí; MFShutdown en webcam_close */
-    if (FAILED(MFStartup(MF_VERSION))) return NULL;
+/* ── Negociacion de formato ────────────────────────────────────────────── */
 
-    IMFActivate **ppDevices = NULL;
-    UINT32 count = 0;
+/* Intenta fijar el tipo de salida `cand` a (w,h). Orden: tipo nativo exacto (mayor fps),
+ * tipo sintetizado (requiere video processing del reader), tipo nativo mas cercano. */
+static bool set_output_type(IMFSourceReader *r, WebcamPixelFormat cand, int w, int h) {
+    GUID sub;
+    if (!fmt_to_guid(cand, &sub)) return false;
 
-    if (FAILED(enum_devices_internal(&ppDevices, &count)) ||
-        device_index >= (int)count) {
-        for (UINT32 i = 0; i < count; i++) SafeRelease(&ppDevices[i]);
-        CoTaskMemFree(ppDevices);
-        MFShutdown();
+    IMFMediaType *exact = NULL, *closest = NULL;
+    int exact_fps = -1, closest_dist = INT_MAX;
+
+    for (DWORD i = 0; ; i++) {
+        IMFMediaType *t = NULL;
+        if (FAILED(r->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &t))) break;
+        GUID s; UINT32 tw = 0, th = 0;
+        bool used = false;
+        if (SUCCEEDED(t->GetGUID(MF_MT_SUBTYPE, &s)) && IsEqualGUID(s, sub) &&
+            SUCCEEDED(MFGetAttributeSize(t, MF_MT_FRAME_SIZE, &tw, &th))) {
+            if ((int)tw == w && (int)th == h) {
+                int fps = ratio_to_fps(t);
+                if (fps > exact_fps) { SafeRelease(&exact); exact = t; exact_fps = fps; used = true; }
+            } else {
+                int d = abs((int)tw - w) + abs((int)th - h);
+                if (d < closest_dist) { SafeRelease(&closest); closest = t; closest_dist = d; used = true; }
+            }
+        }
+        if (!used) SafeRelease(&t);
+    }
+
+    bool ok = false;
+    if (exact) ok = SUCCEEDED(r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, exact));
+
+    if (!ok) {
+        IMFMediaType *t = NULL;
+        if (SUCCEEDED(MFCreateMediaType(&t))) {
+            t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            t->SetGUID(MF_MT_SUBTYPE, sub);
+            MFSetAttributeSize(t, MF_MT_FRAME_SIZE, (UINT32)w, (UINT32)h);
+            if (cand == WEBCAM_FMT_BGR24 || cand == WEBCAM_FMT_BGR32) {
+                /* Pedir filas top-down (stride positivo) al convertidor */
+                t->SetUINT32(MF_MT_DEFAULT_STRIDE, (UINT32)(w * webcam_internal_bpp(cand)));
+                ok = SUCCEEDED(r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, t));
+                if (!ok) t->DeleteItem(MF_MT_DEFAULT_STRIDE);
+            }
+            if (!ok) ok = SUCCEEDED(r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, t));
+            SafeRelease(&t);
+        }
+    }
+    if (!ok && closest)
+        ok = SUCCEEDED(r->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, closest));
+
+    SafeRelease(&exact);
+    SafeRelease(&closest);
+    return ok;
+}
+
+static int negotiate_format(Webcam *cam, IMFSourceReader *r) {
+    WebcamPixelFormat cand[8];
+    int n = 0;
+    WebcamPixelFormat want = cam->req_format;
+    bool want_rgb = webcam_internal_is_rgb_family(want) != 0;
+    GUID dummy;
+
+    if (fmt_to_guid(want, &dummy)) cand[n++] = want;
+    if (want_rgb) {
+        /* MF convierte a BGR32 con su video processor; si no, origen YUV/MJPEG + software */
+        WebcamPixelFormat fb[] = { WEBCAM_FMT_BGR32, WEBCAM_FMT_BGR24, WEBCAM_FMT_YUYV,
+                                   WEBCAM_FMT_NV12, WEBCAM_FMT_MJPEG };
+        for (size_t i = 0; i < sizeof fb / sizeof fb[0]; i++) {
+            bool seen = false;
+            for (int k = 0; k < n; k++) seen = seen || cand[k] == fb[i];
+            if (seen) continue;
+            if (fb[i] == WEBCAM_FMT_MJPEG && !webcam_internal_has_mjpeg()) continue;
+            cand[n++] = fb[i];
+        }
+    }
+    if (n == 0) return WEBCAM_ERR_FORMAT;
+
+    bool done = false;
+    for (int i = 0; i < n && !done; i++) {
+        if (!set_output_type(r, cand[i], cam->req_width, cam->req_height)) continue;
+
+        IMFMediaType *cur = NULL;
+        if (FAILED(r->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) continue;
+
+        GUID sub; UINT32 w = 0, h = 0; WebcamPixelFormat got;
+        bool good = SUCCEEDED(cur->GetGUID(MF_MT_SUBTYPE, &sub)) && guid_to_fmt(sub, &got) &&
+                    SUCCEEDED(MFGetAttributeSize(cur, MF_MT_FRAME_SIZE, &w, &h));
+        if (good) {
+            INT32 stride = 0;
+            UINT32 raw = 0;
+            if (SUCCEEDED(cur->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw))) stride = (INT32)raw;
+            else if (FAILED(MFGetStrideForBitmapInfoHeader(sub.Data1, w, (LONG*)&stride))) stride = 0;
+            if (stride == 0) stride = webcam_internal_min_stride(got, (int)w);
+
+            cam->actual_width  = (int)w;
+            cam->actual_height = (int)h;
+            cam->native_format = got;
+            cam->native_stride = stride;
+            cam->soft_convert  = want_rgb && got != want;
+            cam->format        = cam->soft_convert ? want : got;
+            done = true;
+        }
+        SafeRelease(&cur);
+    }
+    return done ? WEBCAM_OK : WEBCAM_ERR_FORMAT;
+}
+
+/* ── Apertura / cierre ─────────────────────────────────────────────────── */
+
+static void release_frame_internal(Webcam *cam) {
+    if (cam->locked) {
+        if (cam->current_2d) cam->current_2d->Unlock2D();
+        else if (cam->current_buffer) cam->current_buffer->Unlock();
+        cam->locked = false;
+    }
+    SafeRelease(&cam->current_2d);
+    SafeRelease(&cam->current_buffer);
+    SafeRelease(&cam->current_sample);
+}
+
+static void cam_stop(Webcam *cam) {
+    release_frame_internal(cam);
+    SafeRelease(&cam->procAmp);
+    SafeRelease(&cam->camControl);
+    SafeRelease(&cam->reader);
+    free(cam->conv);
+    cam->conv = NULL; cam->conv_size = 0;
+    if (cam->mf_started) { MFShutdown(); cam->mf_started = false; }
+}
+
+static int cam_start(Webcam *cam) {
+    ComScope com;
+    if (FAILED(MFStartup(MF_VERSION))) return WEBCAM_ERR_IO;
+    cam->mf_started = true;
+
+    IMFMediaSource *src = NULL;
+    IMFAttributes  *attr = NULL;
+    int rc = activate_device(cam->device_index, &src);
+
+    if (rc == WEBCAM_OK) {
+        HRESULT hr = MFCreateAttributes(&attr, 2);
+        if (SUCCEEDED(hr)) {
+            /* Permite conversion de color (YUY2/NV12/MJPG -> RGB32) dentro del reader */
+            attr->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+            /* Libera la camara al soltar el reader */
+            attr->SetUINT32(MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, TRUE);
+            hr = MFCreateSourceReaderFromMediaSource(src, attr, &cam->reader);
+        }
+        if (FAILED(hr)) rc = hr_to_err(hr);
+    }
+    if (rc == WEBCAM_OK) {
+        cam->reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        cam->reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+        rc = negotiate_format(cam, cam->reader);
+    }
+    if (rc == WEBCAM_OK && cam->soft_convert) {
+        cam->conv_size = webcam_convert_size(cam->actual_width, cam->actual_height, cam->format);
+        cam->conv = (unsigned char*)malloc(cam->conv_size);
+        if (!cam->conv) rc = WEBCAM_ERR_NOMEM;
+    }
+    if (rc == WEBCAM_OK) {
+        src->QueryInterface(IID_PPV_ARGS(&cam->procAmp));      /* pueden no existir */
+        src->QueryInterface(IID_PPV_ARGS(&cam->camControl));
+    }
+
+    SafeRelease(&attr);
+    SafeRelease(&src);
+    if (rc != WEBCAM_OK) cam_stop(cam);
+    return rc;
+}
+
+WEBCAM_API Webcam* webcam_open(int width, int height, int device_index, WebcamPixelFormat format) {
+    if (width <= 0 || height <= 0 || device_index < 0) {
+        webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
         return NULL;
     }
+    Webcam *cam = (Webcam*)calloc(1, sizeof *cam);
+    if (!cam) { webcam_internal_set_error(WEBCAM_ERR_NOMEM); return NULL; }
 
-    IMFMediaSource *pSource = NULL;
-    HRESULT hr = ppDevices[device_index]->ActivateObject(IID_PPV_ARGS(&pSource));
-    for (UINT32 i = 0; i < count; i++) SafeRelease(&ppDevices[i]);
-    CoTaskMemFree(ppDevices);
-    if (FAILED(hr)) { MFShutdown(); return NULL; }
+    cam->device_index = device_index;
+    cam->req_width = width; cam->req_height = height; cam->req_format = format;
+    cam->timeout_ms = WEBCAM_DEFAULT_TIMEOUT_MS;
 
-    IMFSourceReader *pReader = NULL;
-    hr = MFCreateSourceReaderFromMediaSource(pSource, NULL, &pReader);
-    if (FAILED(hr)) {
-        SafeRelease(&pSource);
-        MFShutdown();
-        return NULL;
-    }
-
-    /*
-     * Configurar tipo de media.
-     * FIX: helper webcam_format_to_mf_guid elimina el switch duplicado
-     * que aparecía dos veces en el original.
-     */
-    IMFMediaType *pType = NULL;
-    MFCreateMediaType(&pType);
-    pType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    pType->SetGUID(MF_MT_SUBTYPE, webcam_format_to_mf_guid(format));
-    MFSetAttributeSize(pType, MF_MT_FRAME_SIZE, width, height);
-
-    hr = pReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                                       NULL, pType);
-
-    if (FAILED(hr)) {
-        /* Fallback: intentar sin resolución específica */
-        pType->DeleteAllItems();
-        pType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        pType->SetGUID(MF_MT_SUBTYPE, webcam_format_to_mf_guid(format));
-        hr = pReader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-                                           NULL, pType);
-    }
-    SafeRelease(&pType);
-
-    if (FAILED(hr)) {
-        SafeRelease(&pReader);
-        SafeRelease(&pSource);
-        MFShutdown();
-        return NULL;
-    }
-
-    /* Leer resolución real negociada */
-    int final_w = width, final_h = height;
-    IMFMediaType *pCurrentType = NULL;
-    if (SUCCEEDED(pReader->GetCurrentMediaType(
-            MF_SOURCE_READER_FIRST_VIDEO_STREAM, &pCurrentType))) {
-        MFGetAttributeSize(pCurrentType, MF_MT_FRAME_SIZE,
-                           (UINT32*)&final_w, (UINT32*)&final_h);
-        SafeRelease(&pCurrentType);
-    }
-
-    Webcam *cam = new Webcam();
-    cam->reader         = pReader;
-    cam->actual_width   = final_w;
-    cam->actual_height  = final_h;
-    cam->format         = format;
-    cam->current_sample = NULL;
-    cam->current_buffer = NULL;
-
-    pSource->QueryInterface(IID_PPV_ARGS(&cam->procAmp));
-    pSource->QueryInterface(IID_PPV_ARGS(&cam->camControl));
-    SafeRelease(&pSource);
-
+    int rc = cam_start(cam);
+    if (rc != WEBCAM_OK) { free(cam); webcam_internal_set_error(rc); return NULL; }
+    webcam_internal_set_error(WEBCAM_OK);
     return cam;
 }
 
-WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
-    if (!cam || !cam->reader || !frame) return -1;
-
-    /* Liberar sample/buffer anterior */
-    SafeRelease(&cam->current_buffer);
-    SafeRelease(&cam->current_sample);
-
-    DWORD flags = 0;
-    HRESULT hr = cam->reader->ReadSample(
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        0, NULL, &flags, NULL, &cam->current_sample);
-
-    if (FAILED(hr) || !cam->current_sample) return -1;
-
-    /*
-     * Optimización zero-copy: si el sample tiene un único buffer,
-     * accedemos directo sin ConvertToContiguousBuffer (que puede copiar).
-     * Solo consolidamos cuando hay múltiples buffers (raro en webcams).
-     */
-    DWORD buf_count = 0;
-    cam->current_sample->GetBufferCount(&buf_count);
-
-    IMFMediaBuffer *pBuf = NULL;
-    if (buf_count == 1) {
-        cam->current_sample->GetBufferByIndex(0, &pBuf);
-    } else {
-        cam->current_sample->ConvertToContiguousBuffer(&pBuf);
-    }
-
-    if (!pBuf) return -1;
-    cam->current_buffer = pBuf;
-
-    BYTE  *pData = NULL;
-    DWORD  len   = 0;
-    if (FAILED(cam->current_buffer->Lock(&pData, NULL, &len))) {
-        SafeRelease(&cam->current_buffer);
-        return -1;
-    }
-
-    frame->data         = (const unsigned char*)pData;
-    frame->width        = cam->actual_width;
-    frame->height       = cam->actual_height;
-    frame->format       = cam->format;
-    frame->timestamp_ms = GetTickCount64();
-    frame->size         = webcam_calc_frame_size(cam->format,
-                              cam->actual_width, cam->actual_height, len);
-    return 0;
-}
-
-WEBCAM_API void webcam_release_frame(Webcam *cam) {
-    if (!cam || !cam->current_buffer) return;
-
-    cam->current_buffer->Unlock();
-
-    /*
-     * BUG FIX: SafeRelease después de Unlock.
-     * Sin esto, webcam_close llamaba Unlock() una segunda vez
-     * sobre el mismo buffer → comportamiento indefinido.
-     */
-    SafeRelease(&cam->current_buffer);
+WEBCAM_API int webcam_reopen(Webcam *cam) {
+    if (!cam) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    ComScope com;     /* mantiene COM vivo mientras se liberan los objetos */
+    cam_stop(cam);
+    int rc = cam_start(cam);
+    return rc == WEBCAM_OK ? WEBCAM_OK : webcam_internal_set_error(rc);
 }
 
 WEBCAM_API void webcam_close(Webcam *cam) {
     if (!cam) return;
+    ComScope com;
+    cam_stop(cam);
+    free(cam);
+}
 
-    /* current_buffer puede estar locked si el usuario olvidó release_frame */
-    if (cam->current_buffer) {
-        cam->current_buffer->Unlock();
+WEBCAM_API int webcam_set_timeout(Webcam *cam, int timeout_ms) {
+    if (!cam || timeout_ms < 0) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    cam->timeout_ms = timeout_ms;
+    return WEBCAM_OK;
+}
+
+/* ── Captura ───────────────────────────────────────────────────────────── */
+
+WEBCAM_API void webcam_release_frame(Webcam *cam) {
+    if (cam) release_frame_internal(cam);
+}
+
+WEBCAM_API int webcam_capture(Webcam *cam, WebcamFrame *frame) {
+    if (!cam || !frame) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    if (!cam->reader)   return webcam_internal_set_error(WEBCAM_ERR_DISCONNECTED);
+
+    release_frame_internal(cam);   /* el frame anterior deja de ser valido */
+
+    DWORD t0 = GetTickCount();
+    int bad = 0;
+
+    for (;;) {
+        DWORD flags = 0;
+        LONGLONG ts100ns = 0;
+        IMFSample *sample = NULL;
+
+        HRESULT hr = cam->reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL,
+                                              &flags, &ts100ns, &sample);
+        if (FAILED(hr))                                return webcam_internal_set_error(hr_to_err(hr));
+        if (flags & MF_SOURCE_READERF_ERROR)           { SafeRelease(&sample); return webcam_internal_set_error(WEBCAM_ERR_IO); }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM)     { SafeRelease(&sample); return webcam_internal_set_error(WEBCAM_ERR_DISCONNECTED); }
+
+        if (!sample) {   /* STREAMTICK / hueco: reintentar hasta agotar el timeout */
+            if ((int)(GetTickCount() - t0) >= cam->timeout_ms) return webcam_internal_set_error(WEBCAM_ERR_TIMEOUT);
+            continue;
+        }
+
+        DWORD nbuf = 0;
+        IMFMediaBuffer *buf = NULL;
+        sample->GetBufferCount(&nbuf);
+        if (nbuf == 1) sample->GetBufferByIndex(0, &buf);
+        else           sample->ConvertToContiguousBuffer(&buf);
+        if (!buf) { sample->Release(); return webcam_internal_set_error(WEBCAM_ERR_IO); }
+
+        /* Preferir Lock2D: devuelve puntero a la fila superior y pitch con signo */
+        IMF2DBuffer *b2 = NULL;
+        BYTE *data = NULL; LONG pitch = 0; DWORD len = 0;
+        bool locked = false;
+        buf->QueryInterface(IID_PPV_ARGS(&b2));
+        if (b2 && SUCCEEDED(b2->Lock2D(&data, &pitch))) {
+            locked = true;
+        } else {
+            SafeRelease(&b2);
+            BYTE *p = NULL;
+            if (SUCCEEDED(buf->Lock(&p, NULL, NULL))) {
+                locked = true;
+                pitch = cam->native_stride;
+                data = p;
+                if (pitch < 0 && webcam_internal_bpp(cam->native_format))
+                    data = p + (size_t)(-pitch) * (size_t)(cam->actual_height - 1);  /* fila superior al final */
+            }
+        }
+        buf->GetCurrentLength(&len);
+
+        if (!locked) { SafeRelease(&b2); buf->Release(); sample->Release(); return webcam_internal_set_error(WEBCAM_ERR_IO); }
+
+        size_t expected = webcam_internal_frame_size(cam->native_format, cam->actual_width,
+                                                      cam->actual_height, abs((int)pitch));
+        bool corrupt = (cam->native_format != WEBCAM_FMT_MJPEG && len < expected) ||
+                       (cam->native_format == WEBCAM_FMT_MJPEG && len == 0);
+        if (corrupt) {
+            if (b2) b2->Unlock2D(); else buf->Unlock();
+            SafeRelease(&b2); buf->Release(); sample->Release();
+            if (++bad >= MAX_BAD_FRAMES) return webcam_internal_set_error(WEBCAM_ERR_IO);
+            continue;
+        }
+
+        uint64_t ts = ts100ns > 0 ? (uint64_t)(ts100ns / 10000) : (uint64_t)GetTickCount64();
+
+        if (cam->soft_convert) {
+            WebcamFrame in;
+            in.data = data; in.width = cam->actual_width; in.height = cam->actual_height;
+            in.size = (int)len; in.format = cam->native_format; in.timestamp_ms = ts; in.stride = (int)pitch;
+            int rc = webcam_convert_frame(&in, cam->format, cam->conv, cam->conv_size);
+
+            if (b2) b2->Unlock2D(); else buf->Unlock();   /* ya copiado: liberar ahora */
+            SafeRelease(&b2); buf->Release(); sample->Release();
+            if (rc != WEBCAM_OK) {
+                if (++bad >= MAX_BAD_FRAMES) return webcam_internal_set_error(rc);
+                continue;
+            }
+            frame->data   = cam->conv;
+            frame->size   = (int)cam->conv_size;
+            frame->stride = cam->actual_width * webcam_internal_bpp(cam->format);
+        } else {
+            cam->current_sample = sample;
+            cam->current_buffer = buf;
+            cam->current_2d     = b2;
+            cam->locked         = true;
+            frame->data   = data;                    /* ZERO-COPY hasta release_frame */
+            frame->size   = (int)len;
+            frame->stride = (int)pitch;
+        }
+        frame->width        = cam->actual_width;
+        frame->height       = cam->actual_height;
+        frame->format       = cam->format;
+        frame->timestamp_ms = ts;
+        return WEBCAM_OK;
     }
-    SafeRelease(&cam->current_buffer);
-    SafeRelease(&cam->current_sample);
-    SafeRelease(&cam->procAmp);
-    SafeRelease(&cam->camControl);
-    SafeRelease(&cam->reader);
-
-    /* Balancear el MFStartup de webcam_open */
-    MFShutdown();
-
-    delete cam;
 }
 
-WEBCAM_API int webcam_get_actual_width(Webcam *cam) {
-    return cam ? cam->actual_width : 0;
-}
+/* ── Informacion ───────────────────────────────────────────────────────── */
 
-WEBCAM_API int webcam_get_actual_height(Webcam *cam) {
-    return cam ? cam->actual_height : 0;
-}
-
+WEBCAM_API int webcam_get_actual_width(Webcam *cam)  { return cam ? cam->actual_width  : 0; }
+WEBCAM_API int webcam_get_actual_height(Webcam *cam) { return cam ? cam->actual_height : 0; }
 WEBCAM_API WebcamPixelFormat webcam_get_format(Webcam *cam) {
     return cam ? cam->format : WEBCAM_FMT_YUYV;
 }
 
-/* ── Helpers internos de parámetros ─────────────────────────────────────── */
+/* ── Controles ─────────────────────────────────────────────────────────── */
+/* Nota: las unidades son las de DirectShow (p. ej. exposicion en log2 segundos), distintas
+ * de V4L2. Para codigo portable usar webcam_get/set_parameter_normalized. */
 
-static long get_proc_amp(Webcam *cam, long prop) {
-    if (!cam->procAmp) return -1;
-    long val, f;
-    return SUCCEEDED(cam->procAmp->Get(prop, &val, &f)) ? val : -1;
+struct PMap { bool camctl; long prop; };
+
+static bool pmap(WebcamParameter p, PMap *m) {
+    switch (p) {
+        case WEBCAM_PARAM_BRIGHTNESS:    *m = { false, VideoProcAmp_Brightness };   return true;
+        case WEBCAM_PARAM_CONTRAST:      *m = { false, VideoProcAmp_Contrast };     return true;
+        case WEBCAM_PARAM_SATURATION:    *m = { false, VideoProcAmp_Saturation };   return true;
+        case WEBCAM_PARAM_SHARPNESS:     *m = { false, VideoProcAmp_Sharpness };    return true;
+        case WEBCAM_PARAM_GAIN:          *m = { false, VideoProcAmp_Gain };         return true;
+        case WEBCAM_PARAM_WHITE_BALANCE: *m = { false, VideoProcAmp_WhiteBalance }; return true;
+        case WEBCAM_PARAM_EXPOSURE:      *m = { true,  CameraControl_Exposure };    return true;
+        case WEBCAM_PARAM_FOCUS:         *m = { true,  CameraControl_Focus };       return true;
+        case WEBCAM_PARAM_ZOOM:          *m = { true,  CameraControl_Zoom };        return true;
+        default: return false;
+    }
 }
 
-static long get_cam_ctrl(Webcam *cam, long prop) {
-    if (!cam->camControl) return -1;
-    long val, f;
-    return SUCCEEDED(cam->camControl->Get(prop, &val, &f)) ? val : -1;
+static int get_range(Webcam *c, const PMap &m, WebcamParamRange *r) {
+    long mn = 0, mx = 0, st = 1, df = 0, caps = 0;
+    HRESULT hr;
+    if (m.camctl) { if (!c->camControl) return WEBCAM_ERR_UNSUPPORTED; hr = c->camControl->GetRange(m.prop, &mn, &mx, &st, &df, &caps); }
+    else          { if (!c->procAmp)    return WEBCAM_ERR_UNSUPPORTED; hr = c->procAmp->GetRange(m.prop, &mn, &mx, &st, &df, &caps); }
+    if (FAILED(hr)) return WEBCAM_ERR_UNSUPPORTED;
+    r->min = mn; r->max = mx; r->step = st > 0 ? st : 1; r->def = df;
+    r->has_auto = (caps & 1) ? 1 : 0;   /* *_Flags_Auto == 1 */
+    return WEBCAM_OK;
 }
 
-static int set_proc_amp(Webcam *cam, long prop, long val, int is_auto) {
-    if (!cam->procAmp) return -1;
-    return SUCCEEDED(cam->procAmp->Set(prop, val,
-        is_auto ? VideoProcAmp_Flags_Auto : VideoProcAmp_Flags_Manual)) ? 0 : -1;
+static HRESULT ctl_get(Webcam *c, const PMap &m, long *v, long *flags) {
+    if (m.camctl) return c->camControl ? c->camControl->Get(m.prop, v, flags) : E_NOINTERFACE;
+    return c->procAmp ? c->procAmp->Get(m.prop, v, flags) : E_NOINTERFACE;
 }
 
-static int set_cam_ctrl(Webcam *cam, long prop, long val, int is_auto) {
-    if (!cam->camControl) return -1;
-    return SUCCEEDED(cam->camControl->Set(prop, val,
-        is_auto ? CameraControl_Flags_Auto : CameraControl_Flags_Manual)) ? 0 : -1;
+static HRESULT ctl_set(Webcam *c, const PMap &m, long v, bool is_auto) {
+    if (m.camctl) {
+        if (!c->camControl) return E_NOINTERFACE;
+        return c->camControl->Set(m.prop, v, is_auto ? CameraControl_Flags_Auto : CameraControl_Flags_Manual);
+    }
+    if (!c->procAmp) return E_NOINTERFACE;
+    return c->procAmp->Set(m.prop, v, is_auto ? VideoProcAmp_Flags_Auto : VideoProcAmp_Flags_Manual);
+}
+
+WEBCAM_API int webcam_get_parameter_range(Webcam *cam, WebcamParameter param, WebcamParamRange *range) {
+    PMap m;
+    if (!cam || !range) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    if (!pmap(param, &m)) return webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
+    int rc = get_range(cam, m, range);
+    return rc == WEBCAM_OK ? WEBCAM_OK : webcam_internal_set_error(rc);
+}
+
+WEBCAM_API int webcam_get_parameter_ex(Webcam *cam, WebcamParameter param, long *value) {
+    PMap m; long v = 0, f = 0;
+    if (!cam || !value) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    if (!pmap(param, &m)) return webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
+    if (FAILED(ctl_get(cam, m, &v, &f))) return webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
+    *value = v;
+    return WEBCAM_OK;
 }
 
 WEBCAM_API long webcam_get_parameter(Webcam *cam, WebcamParameter param) {
-    if (!cam) return -1;
-    switch (param) {
-        case WEBCAM_PARAM_BRIGHTNESS: return get_proc_amp(cam, VideoProcAmp_Brightness);
-        case WEBCAM_PARAM_CONTRAST:   return get_proc_amp(cam, VideoProcAmp_Contrast);
-        case WEBCAM_PARAM_SATURATION: return get_proc_amp(cam, VideoProcAmp_Saturation);
-        case WEBCAM_PARAM_SHARPNESS:  return get_proc_amp(cam, VideoProcAmp_Sharpness);
-        case WEBCAM_PARAM_GAIN:       return get_proc_amp(cam, VideoProcAmp_Gain);
-        case WEBCAM_PARAM_EXPOSURE:   return get_cam_ctrl(cam, CameraControl_Exposure);
-        case WEBCAM_PARAM_FOCUS:      return get_cam_ctrl(cam, CameraControl_Focus);
-        case WEBCAM_PARAM_ZOOM:       return get_cam_ctrl(cam, CameraControl_Zoom);
-    }
-    return -1;
+    long v = 0;
+    return webcam_get_parameter_ex(cam, param, &v) == WEBCAM_OK ? v : -1;
 }
 
 WEBCAM_API int webcam_set_parameter(Webcam *cam, WebcamParameter param, long value) {
-    if (!cam) return -1;
-    switch (param) {
-        case WEBCAM_PARAM_BRIGHTNESS: return set_proc_amp(cam, VideoProcAmp_Brightness, value, 0);
-        case WEBCAM_PARAM_CONTRAST:   return set_proc_amp(cam, VideoProcAmp_Contrast,   value, 0);
-        case WEBCAM_PARAM_SATURATION: return set_proc_amp(cam, VideoProcAmp_Saturation, value, 0);
-        case WEBCAM_PARAM_SHARPNESS:  return set_proc_amp(cam, VideoProcAmp_Sharpness,  value, 0);
-        case WEBCAM_PARAM_GAIN:       return set_proc_amp(cam, VideoProcAmp_Gain,        value, 0);
-        case WEBCAM_PARAM_EXPOSURE:   return set_cam_ctrl(cam, CameraControl_Exposure,  value, 0);
-        case WEBCAM_PARAM_FOCUS:      return set_cam_ctrl(cam, CameraControl_Focus,     value, 0);
-        case WEBCAM_PARAM_ZOOM:       return set_cam_ctrl(cam, CameraControl_Zoom,      value, 0);
-    }
-    return -1;
+    PMap m;
+    if (!cam) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    if (!pmap(param, &m)) return webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
+    return SUCCEEDED(ctl_set(cam, m, value, false)) ? WEBCAM_OK
+                                                    : webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
 }
 
 WEBCAM_API int webcam_set_auto(Webcam *cam, WebcamParameter param, int is_auto) {
-    if (!cam) return -1;
-    switch (param) {
-        case WEBCAM_PARAM_EXPOSURE: return set_cam_ctrl(cam, CameraControl_Exposure, 0, is_auto);
-        case WEBCAM_PARAM_FOCUS:    return set_cam_ctrl(cam, CameraControl_Focus,    0, is_auto);
+    PMap m; long v = 0, f = 0;
+    if (!cam) return webcam_internal_set_error(WEBCAM_ERR_INVALID_ARG);
+    if (!pmap(param, &m)) return webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
+
+    /* Conservar el valor actual al cambiar de modo (antes se forzaba 0 al pasar a manual) */
+    if (FAILED(ctl_get(cam, m, &v, &f))) {
+        WebcamParamRange r;
+        v = (get_range(cam, m, &r) == WEBCAM_OK) ? r.def : 0;
     }
-    return -1;
+    return SUCCEEDED(ctl_set(cam, m, v, is_auto != 0)) ? WEBCAM_OK
+                                                        : webcam_internal_set_error(WEBCAM_ERR_UNSUPPORTED);
 }
 
 } /* extern "C" */

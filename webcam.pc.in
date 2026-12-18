@@ -1,0 +1,9 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: webcam
+Description: Captura de webcam zero-copy (V4L2 / Media Foundation)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lwebcam
+Cflags: -I${includedir}

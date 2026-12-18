@@ -1,0 +1,137 @@
+name: Build webcam library
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── Tests rapidos con backend simulado + sanitizers + analisis estatico ──
+  test:
+    name: tests (linux, asan+ubsan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar herramientas
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build cppcheck
+      - name: Configurar (warnings como errores + sanitizers)
+        run: >
+          cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DWEBCAM_SANITIZE=ON -DWEBCAM_WARNINGS_AS_ERRORS=ON
+      - run: cmake --build build-test
+      - run: ctest --test-dir build-test --output-on-failure
+      - name: Sin decodificador MJPEG
+        run: |
+          cmake -S . -B build-nomjpeg -G Ninja -DWEBCAM_ENABLE_MJPEG_DECODE=OFF -DWEBCAM_WARNINGS_AS_ERRORS=ON
+          cmake --build build-nomjpeg
+          ctest --test-dir build-nomjpeg --output-on-failure
+      - name: cppcheck (informativo)
+        continue-on-error: true
+        run: >
+          cppcheck --error-exitcode=1 --enable=warning,portability
+          --suppress=missingIncludeSystem -Iinclude -Isrc
+          src/webcam_common.c src/webcam_linux.c src/webcam_fake.c
+
+  # ── Binarios de distribucion ─────────────────────────────────────────────
+  build:
+    name: build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64,     os: ubuntu-latest,    args: "-DWEBCAM_WARNINGS_AS_ERRORS=ON", arch: x64 }
+          - { name: linux-arm64,   os: ubuntu-24.04-arm, args: "-DWEBCAM_WARNINGS_AS_ERRORS=ON", arch: arm64 }
+          - { name: windows-x64,   os: windows-latest,   args: "-A x64",   arch: x64 }
+          - { name: windows-arm64, os: windows-11-arm,   args: "-A ARM64", arch: arm64 }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar
+        run: cmake -S . -B build ${{ matrix.args }} -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compilar
+        run: cmake --build build --config Release --parallel
+
+      - name: Tests (backend simulado)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Instalar en carpeta de distribucion
+        run: cmake --install build --config Release --prefix dist
+
+      - name: Verificar simbolos exportados (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          nm -D --defined-only dist/lib/libwebcam.so | grep -c " T webcam_"
+          readelf -d dist/lib/libwebcam.so | grep -E "SONAME|NEEDED"
+
+      - name: Entorno MSVC (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Verificar simbolos exportados (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          dumpbin /exports dist\bin\webcam.dll
+          dumpbin /dependents dist\bin\webcam.dll
+
+      - name: Empaquetar
+        shell: bash
+        run: |
+          mkdir -p package
+          cp -a dist/include package/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp dist/bin/webcam.dll package/
+            cp dist/lib/webcam.lib package/
+          else
+            cp -a dist/lib/libwebcam.so* package/
+            cp dist/lib/pkgconfig/webcam.pc package/
+          fi
+          cp README.md CHANGELOG.md package/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webcam-${{ matrix.name }}
+          path: package/
+          if-no-files-found: error
+
+  # ── Release al subir un tag vX.Y.Z ───────────────────────────────────────
+  release:
+    name: Publicar release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Crear zips y checksums
+        run: |
+          cd artifacts
+          for d in webcam-*; do
+            (cd "$d" && zip -r -y "../${d}-${GITHUB_REF_NAME}.zip" .)
+          done
+          sha256sum *.zip > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true

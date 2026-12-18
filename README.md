@@ -1,474 +1,170 @@
-# Librería Webcam - Documentación
+# webcamlib
 
-Librería multiplataforma (Linux/Windows) para captura de video desde webcams con **zero-copy** para máxima performance.
+Libreria C para capturar video de webcams con **zero-copy**, en **Linux (V4L2)** y **Windows (Media Foundation)**,
+con una API unica y chica. Se compila como `libwebcam.so` / `webcam.dll`.
 
-## 📋 Tabla de Contenidos
+- Enumeracion de camaras, consulta de modos (formato, resolucion, fps) y seleccion automatica del mejor.
+- Captura zero-copy: el puntero del frame apunta al buffer del driver.
+- Conversion por software a RGB24 / RGB32 / BGR24 / BGR32 (desde YUYV, I420, NV12 y MJPEG).
+- Controles (brillo, contraste, exposicion, foco, zoom, ganancia, balance de blancos...) con rangos y valores normalizados.
+- Recuperacion ante desconexion (`webcam_reopen`) y codigos de error uniformes.
+- Tests sin hardware (backend simulado), CI y binarios para Linux x64/arm64 y Windows x64/arm64.
 
-- [Características](#características)
-- [Conceptos Básicos](#conceptos-básicos)
-- [Ejemplos de Uso](#ejemplos-de-uso)
-- [API Reference](#api-reference)
-- [Formatos Soportados](#formatos-soportados)
-- [Performance](#performance)
+## Compilar
 
----
-
-## Características
-
-✅ **Zero-Copy**: Acceso directo al buffer de la cámara sin copias  
-✅ **Query de Capacidades**: Descubre formatos y resoluciones soportadas  
-✅ **Múltiples Formatos**: RGB24, RGB32, YUYV, YUV420, MJPEG  
-✅ **Múltiples Buffers**: 4 buffers para evitar frame drops  
-✅ **Controles**: Brillo, contraste, exposición, enfoque, zoom, etc.  
-✅ **Multiplataforma**: Linux (V4L2) y Windows (Media Foundation)
-
----
-
-## Conceptos Básicos
-
-### Zero-Copy
-
-El frame capturado **NO se copia** a memoria. El puntero `frame.data` apunta directamente al buffer mapeado de la cámara.
-
-**Restricciones:**
-- `frame.data` es **read-only**
-- Válido solo hasta el próximo `capture()` o `release_frame()`
-- Debes llamar `webcam_release_frame()` antes del siguiente frame
-
-### Flujo de Trabajo
-
-```
-1. Listar dispositivos
-2. Query de capacidades (opcional pero recomendado)
-3. Seleccionar mejor formato
-4. Abrir cámara
-5. Loop:
-   - Capturar frame (zero-copy)
-   - Procesar frame.data
-   - Liberar frame
-6. Cerrar cámara
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release          # tests con backend simulado
+cmake --install build --config Release --prefix dist
 ```
 
----
+| Opcion CMake                  | Defecto | Descripcion                                         |
+|-------------------------------|---------|-----------------------------------------------------|
+| `WEBCAM_BUILD_EXAMPLES`       | ON      | Compila `demo_app`                                  |
+| `WEBCAM_BUILD_TESTS`          | ON      | Compila y registra los tests                        |
+| `WEBCAM_ENABLE_MJPEG_DECODE`  | ON      | Incluye el decodificador MJPEG (`stb_image`)        |
+| `WEBCAM_WARNINGS_AS_ERRORS`   | OFF     | `-Werror` / `/WX`                                   |
+| `WEBCAM_SANITIZE`             | OFF     | Tests con ASan + UBSan (GCC/Clang)                  |
 
-## Ejemplos de Uso
+Requisitos: CMake >= 3.15 y un compilador C (en Windows tambien C++17; MSVC o MinGW).
+En Linux solo se usan los headers del kernel (`linux/videodev2.h`); no hay dependencias externas.
 
-### Ejemplo 1: Captura Básica
+### Binarios precompilados (GitHub Actions)
+
+El workflow `.github/workflows/build.yml` compila y prueba en cada push/PR y publica artefactos
+`webcam-linux-x64`, `webcam-linux-arm64`, `webcam-windows-x64` y `webcam-windows-arm64`.
+Para publicar un release con los zips y `SHA256SUMS.txt`:
+
+```bash
+git tag v2.0.0 && git push --tags
+```
+
+## Uso rapido
 
 ```c
 #include "webcam.h"
-#include <stdio.h>
-#include <stdlib.h>
 
-int main() {
-    // Abrir primera cámara en 640x480 YUYV
-    Webcam* cam = webcam_open(640, 480, 0, WEBCAM_FMT_YUYV);
-    if (!cam) {
-        printf("Error abriendo cámara\n");
-        return -1;
-    }
-    
-    printf("Cámara abierta: %dx%d\n",
-           webcam_get_actual_width(cam),
-           webcam_get_actual_height(cam));
-    
-    // Capturar 10 frames
-    WebcamFrame frame;
-    for (int i = 0; i < 10; i++) {
-        if (webcam_capture(cam, &frame) == 0) {
-            printf("Frame %d: %d bytes\n", i, frame.size);
-            
-            // Procesar frame.data aquí...
-            
-            webcam_release_frame(cam);
-        }
-    }
-    
-    webcam_close(cam);
-    return 0;
+Webcam *cam = webcam_open(1280, 720, 0, WEBCAM_FMT_RGB24);
+if (!cam) { fprintf(stderr, "%s\n", webcam_strerror(webcam_last_error())); return 1; }
+
+WebcamFrame f;
+for (int i = 0; i < 100; i++) {
+    int rc = webcam_capture(cam, &f);
+    if (rc == WEBCAM_ERR_DISCONNECTED) { webcam_reopen(cam); continue; }
+    if (rc != WEBCAM_OK) continue;
+
+    /* fila y = f.data + y * f.stride ;  f.format indica el orden de bytes */
+    process(f.data, f.width, f.height, f.stride);
+
+    webcam_release_frame(cam);      /* devuelve el buffer al driver */
 }
+webcam_close(cam);
 ```
 
-### Ejemplo 2: Listar Dispositivos
+Ejemplo completo en [`examples/main.c`](examples/main.c): lista camaras, elige el mejor modo, captura y guarda `frame0.ppm`.
+
+### Elegir el mejor modo
 
 ```c
-#include "webcam.h"
-#include <stdio.h>
-
-int main() {
-    int count;
-    WebcamInfo* devices = webcam_list_devices(&count);
-    
-    printf("Cámaras encontradas: %d\n\n", count);
-    
-    for (int i = 0; i < count; i++) {
-        printf("[%d] %s\n", devices[i].index, devices[i].name);
-        printf("    Path: %s\n\n", devices[i].path);
-    }
-    
-    webcam_free_list(devices);
-    return 0;
-}
+WebcamCapabilities *caps = webcam_query_capabilities(device_index);
+WebcamFormatInfo *best = webcam_find_best_format(caps, 1280, 720, WEBCAM_FMT_YUYV);
+/* Prioridad: formato exacto > resolucion mas cercana > fps >= 30 mas cercano a 30 */
+Webcam *cam = webcam_open(best->width, best->height, device_index, best->format);
+webcam_free_capabilities(caps);   /* `best` apunta dentro de caps */
 ```
-
-### Ejemplo 3: Query de Capacidades
-
-```c
-#include "webcam.h"
-#include <stdio.h>
-
-int main() {
-    WebcamCapabilities* caps = webcam_query_capabilities(0);
-    if (!caps) {
-        printf("Error obteniendo capacidades\n");
-        return -1;
-    }
-    
-    printf("Resoluciones soportadas:\n");
-    printf("  Min: %dx%d\n", caps->min_width, caps->min_height);
-    printf("  Max: %dx%d\n\n", caps->max_width, caps->max_height);
-    
-    printf("Formatos disponibles: %d\n\n", caps->format_count);
-    
-    const char* format_names[] = {"RGB24", "RGB32", "YUYV", "YUV420", "MJPEG"};
-    
-    for (int i = 0; i < caps->format_count; i++) {
-        printf("  %4dx%4d @ %2d fps - %s\n",
-               caps->formats[i].width,
-               caps->formats[i].height,
-               caps->formats[i].fps,
-               format_names[caps->formats[i].format]);
-    }
-    
-    webcam_free_capabilities(caps);
-    return 0;
-}
-```
-
-### Ejemplo 4: Controles de Cámara
-
-```c
-#include "webcam.h"
-#include <stdio.h>
-
-int main() {
-    Webcam* cam = webcam_open(640, 480, 0, WEBCAM_FMT_YUYV);
-    if (!cam) return -1;
-    
-    // Obtener valores actuales
-    long brightness = webcam_get_parameter(cam, WEBCAM_PARAM_BRIGHTNESS);
-    long contrast = webcam_get_parameter(cam, WEBCAM_PARAM_CONTRAST);
-    
-    printf("Brillo actual: %ld\n", brightness);
-    printf("Contraste actual: %ld\n", contrast);
-    
-    // Ajustar brillo
-    webcam_set_parameter(cam, WEBCAM_PARAM_BRIGHTNESS, 150);
-    
-    // Ajustar contraste
-    webcam_set_parameter(cam, WEBCAM_PARAM_CONTRAST, 100);
-    
-    // Activar exposición automática
-    webcam_set_auto(cam, WEBCAM_PARAM_EXPOSURE, 1);
-    
-    // Desactivar enfoque automático y fijar valor
-    webcam_set_auto(cam, WEBCAM_PARAM_FOCUS, 0);
-    webcam_set_parameter(cam, WEBCAM_PARAM_FOCUS, 50);
-    
-    webcam_close(cam);
-    return 0;
-}
-```
-
-### Ejemplo 5: Guardar Frame como PPM
-
-```c
-#include "webcam.h"
-#include <stdio.h>
-#include <stdlib.h>
-
-void save_yuyv_as_ppm(const char* filename, 
-                      const unsigned char* yuyv, 
-                      int width, int height) {
-    FILE* f = fopen(filename, "wb");
-    fprintf(f, "P6\n%d %d\n255\n", width, height);
-    
-    // Convertir YUYV a RGB y guardar
-    for (int i = 0; i < width * height * 2; i += 4) {
-        int y0 = yuyv[i];
-        int u = yuyv[i + 1] - 128;
-        int y1 = yuyv[i + 2];
-        int v = yuyv[i + 3] - 128;
-        
-        // Pixel 1
-        int r = y0 + (1.402 * v);
-        int g = y0 - (0.344 * u) - (0.714 * v);
-        int b = y0 + (1.772 * u);
-        fputc(r < 0 ? 0 : (r > 255 ? 255 : r), f);
-        fputc(g < 0 ? 0 : (g > 255 ? 255 : g), f);
-        fputc(b < 0 ? 0 : (b > 255 ? 255 : b), f);
-        
-        // Pixel 2
-        r = y1 + (1.402 * v);
-        g = y1 - (0.344 * u) - (0.714 * v);
-        b = y1 + (1.772 * u);
-        fputc(r < 0 ? 0 : (r > 255 ? 255 : r), f);
-        fputc(g < 0 ? 0 : (g > 255 ? 255 : g), f);
-        fputc(b < 0 ? 0 : (b > 255 ? 255 : b), f);
-    }
-    
-    fclose(f);
-}
-
-int main() {
-    Webcam* cam = webcam_open(640, 480, 0, WEBCAM_FMT_YUYV);
-    if (!cam) return -1;
-    
-    WebcamFrame frame;
-    if (webcam_capture(cam, &frame) == 0) {
-        save_yuyv_as_ppm("frame.ppm", frame.data, 
-                         frame.width, frame.height);
-        printf("Frame guardado en frame.ppm\n");
-        webcam_release_frame(cam);
-    }
-    
-    webcam_close(cam);
-    return 0;
-}
-```
-
-### Ejemplo 6: Captura Continua con FPS
-
-```c
-#include "webcam.h"
-#include <stdio.h>
-#include <time.h>
-
-int main() {
-    Webcam* cam = webcam_open(640, 480, 0, WEBCAM_FMT_YUYV);
-    if (!cam) return -1;
-    
-    WebcamFrame frame;
-    int frame_count = 0;
-    time_t start = time(NULL);
-    
-    printf("Capturando durante 10 segundos...\n");
-    
-    while (time(NULL) - start < 10) {
-        if (webcam_capture(cam, &frame) == 0) {
-            frame_count++;
-            
-            // Procesar frame aquí...
-            
-            webcam_release_frame(cam);
-        }
-    }
-    
-    double elapsed = difftime(time(NULL), start);
-    printf("Frames capturados: %d\n", frame_count);
-    printf("FPS promedio: %.2f\n", frame_count / elapsed);
-    
-    webcam_close(cam);
-    return 0;
-}
-```
-
----
-
-## API Reference
-
-### Enumeración de Dispositivos
-
-```c
-WebcamInfo* webcam_list_devices(int *count);
-```
-Lista todos los dispositivos de video disponibles.
-
-**Parámetros:**
-- `count`: Puntero donde se guardará la cantidad de dispositivos
-
-**Retorna:** Array de `WebcamInfo` o `NULL` si no hay dispositivos
-
-**Ejemplo:**
-```c
-int count;
-WebcamInfo* devices = webcam_list_devices(&count);
-// Usar...
-webcam_free_list(devices);
-```
-
----
-
-```c
-void webcam_free_list(WebcamInfo *list);
-```
-Libera la memoria del array de dispositivos.
-
----
-
-### Query de Capacidades
-
-```c
-WebcamCapabilities* webcam_query_capabilities(int device_index);
-```
-Obtiene todos los formatos y resoluciones soportados por un dispositivo.
-
-**Parámetros:**
-- `device_index`: Índice del dispositivo (0 para primera cámara)
-
-**Retorna:** Estructura con capacidades o `NULL` en error
-
----
-
-```c
-void webcam_free_capabilities(WebcamCapabilities *caps);
-```
-Libera memoria de capacidades.
-
----
-
-### Ciclo de Vida de Cámara
-
-```c
-Webcam* webcam_open(int width, int height, int device_index, 
-                    WebcamPixelFormat format);
-```
-Abre y configura una cámara.
-
-**Parámetros:**
-- `width`: Ancho deseado
-- `height`: Alto deseado  
-- `device_index`: Índice del dispositivo
-- `format`: Formato de pixel deseado
-
-**Retorna:** Handle de cámara o `NULL` en error
-
-**Nota:** La resolución real puede diferir. Usar `webcam_get_actual_width/height()` para verificar.
-
----
-
-```c
-int webcam_capture(Webcam *cam, WebcamFrame *frame);
-```
-Captura un frame (zero-copy).
-
-**Parámetros:**
-- `cam`: Handle de cámara
-- `frame`: Estructura donde se guardará info del frame
-
-**Retorna:** 
-- `0`: Éxito
-- `-1`: Error
-- `-2`: Timeout
-
-**IMPORTANTE:** `frame->data` apunta al buffer interno. Llamar `webcam_release_frame()` antes del próximo capture.
-
----
-
-```c
-void webcam_release_frame(Webcam *cam);
-```
-Libera el frame actual para que la cámara pueda reutilizar el buffer.
-
-**Debe llamarse** después de procesar cada frame y antes del siguiente `webcam_capture()`.
-
----
-
-```c
-void webcam_close(Webcam *cam);
-```
-Cierra la cámara y libera recursos.
-
----
-
-### Información
-
-```c
-int webcam_get_actual_width(Webcam *cam);
-int webcam_get_actual_height(Webcam *cam);
-WebcamPixelFormat webcam_get_format(Webcam *cam);
-```
-Obtiene información de la configuración actual de la cámara.
-
----
 
 ### Controles
 
 ```c
-long webcam_get_parameter(Webcam *cam, WebcamParameter param);
-```
-Obtiene valor actual de un parámetro.
+WebcamParamRange r;
+if (webcam_get_parameter_range(cam, WEBCAM_PARAM_BRIGHTNESS, &r) == WEBCAM_OK)
+    printf("brillo: %ld..%ld (paso %ld, defecto %ld)\n", r.min, r.max, r.step, r.def);
 
-**Retorna:** Valor del parámetro o `-1` si no está soportado
-
----
-
-```c
-int webcam_set_parameter(Webcam *cam, WebcamParameter param, long value);
-```
-Establece valor de un parámetro.
-
-**Retorna:** `0` éxito, `-1` error
-
----
-
-```c
-int webcam_set_auto(Webcam *cam, WebcamParameter param, int is_auto);
-```
-Activa/desactiva modo automático para un parámetro.
-
-**Parámetros soportados en auto:**
-- `WEBCAM_PARAM_EXPOSURE`
-- `WEBCAM_PARAM_FOCUS`
-
----
-
-## Formatos Soportados
-
-| Formato | Enum | Bytes/Pixel | Descripción |
-|---------|------|-------------|-------------|
-| RGB24 | `WEBCAM_FMT_RGB24` | 3 | R, G, B |
-| RGB32 | `WEBCAM_FMT_RGB32` | 4 | R, G, B, A |
-| YUYV | `WEBCAM_FMT_YUYV` | 2 | Y₀, U, Y₁, V (packed) |
-| YUV420 | `WEBCAM_FMT_YUV420` | 1.5 | Planar Y + U/4 + V/4 |
-| MJPEG | `WEBCAM_FMT_MJPEG` | Variable | JPEG comprimido |
-
-### ¿Cuál formato usar?
-
-- **YUYV**: Más común, buen balance calidad/velocidad
-- **RGB24/RGB32**: Para display directo o procesamiento RGB
-- **YUV420**: Más eficiente para video encoding
-- **MJPEG**: Para alta resolución con menor bandwidth
-
----
-
-## Performance
-
-### Tips de Optimización
-
-1. **Usar formato nativo de la cámara**: Consultar con `webcam_query_capabilities()`
-2. **Procesar in-place**: Evitar copiar `frame.data`
-3. **YUYV vs RGB**: YUYV es más rápido si no necesitas RGB
-4. **MJPEG para alta resolución**: Menor bandwidth USB
-
----
-
-## Manejo de Errores
-
-```c
-Webcam* cam = webcam_open(640, 480, 0, WEBCAM_FMT_YUYV);
-if (!cam) {
-    fprintf(stderr, "Error: No se pudo abrir la cámara\n");
-    // Verificar permisos, disponibilidad, formato soportado
-    return -1;
-}
-
-WebcamFrame frame;
-int ret = webcam_capture(cam, &frame);
-if (ret == -1) {
-    fprintf(stderr, "Error capturando frame\n");
-} else if (ret == -2) {
-    fprintf(stderr, "Timeout esperando frame\n");
-}
+webcam_set_parameter_normalized(cam, WEBCAM_PARAM_BRIGHTNESS, 0.5);  /* portable: 0.0 .. 1.0 */
+webcam_set_auto(cam, WEBCAM_PARAM_EXPOSURE, 1);                      /* modo automatico */
 ```
 
+Las unidades "crudas" difieren entre plataformas (p. ej. exposicion: 100 us en V4L2, log2 segundos en
+DirectShow): para codigo portable use las funciones `*_normalized`.
+`webcam_set_parameter` desactiva el modo automatico del control antes de escribir el valor.
+
+## Formatos de pixel
+
+Orden de bytes **en memoria**, identico en ambas plataformas:
+
+| Formato               | Descripcion                                      | Zero-copy                          |
+|-----------------------|--------------------------------------------------|------------------------------------|
+| `WEBCAM_FMT_YUYV`     | Y0 U Y1 V (4:2:2 empaquetado)                    | si (Linux y Windows)               |
+| `WEBCAM_FMT_NV12`     | plano Y + plano UV intercalado                   | si                                 |
+| `WEBCAM_FMT_YUV420`   | I420: planos Y, U, V                             | si (segun camara)                  |
+| `WEBCAM_FMT_MJPEG`    | JPEG comprimido por frame                        | si                                 |
+| `WEBCAM_FMT_BGR24` / `BGR32` | B,G,R / B,G,R,A                           | solo si el origen es nativo (Windows) |
+| `WEBCAM_FMT_RGB24` / `RGB32` | R,G,B / R,G,B,A (A = 255)                 | solo si el origen es nativo (Linux, RGB24) |
+
+La mayoria de las webcams solo entregan YUYV y/o MJPEG. Si pide un formato RGB/BGR que la camara no
+produce, la libreria negocia YUYV/MJPEG/NV12 y convierte **por software** a un buffer interno
+(`webcam_get_format()` devuelve lo que realmente recibe). Para maxima velocidad pida el formato
+nativo y procese YUV directamente, o convierta fuera del hilo de captura con `webcam_convert_frame`.
+
+- **MJPEG**: se decodifica con `stb_image`; se inyectan las tablas Huffman estandar cuando la camara las omite.
+- **Stride**: `frame.stride` es con signo. Si es negativo (imagen bottom-up) `data` apunta a la fila
+  superior de la imagen y las filas siguientes estan en direcciones menores.
+- **Planares** (`YUV420`, `NV12`): el plano de croma empieza en `data + |stride| * height`.
+- **Timestamps**: milisegundos de un reloj monotonico; el origen no esta definido.
+
+## Manejo de errores
+
+Las funciones `int` devuelven `WEBCAM_OK` (0) o un codigo negativo del enum `WebcamError`.
+Las que devuelven puntero devuelven `NULL` y dejan la causa en `webcam_last_error()` (por hilo).
+`webcam_strerror(code)` da un texto legible.
+
+| Codigo                       | Significado                                         |
+|------------------------------|-----------------------------------------------------|
+| `WEBCAM_ERR_TIMEOUT`         | `webcam_capture` no recibio frame a tiempo          |
+| `WEBCAM_ERR_DISCONNECTED`    | camara desconectada -> `webcam_reopen()`            |
+| `WEBCAM_ERR_BUSY`            | en uso por otra aplicacion                          |
+| `WEBCAM_ERR_NO_DEVICE`       | indice inexistente / sin permisos                   |
+| `WEBCAM_ERR_FORMAT`          | no se pudo negociar un formato utilizable           |
+| `WEBCAM_ERR_UNSUPPORTED`     | control, formato o funcion no soportada             |
+| `WEBCAM_ERR_INVALID_ARG`, `NOMEM`, `IO`, `GENERIC` | ver `webcam.h`                  |
+
+## Referencia de la API
+
+| Funcion | Descripcion |
+|---|---|
+| `webcam_list_devices` / `webcam_free_list` | Enumera camaras (`index`, `name`, `path`) |
+| `webcam_query_capabilities` / `webcam_free_capabilities` | Modos disponibles |
+| `webcam_find_best_format` | Mejor modo para una preferencia |
+| `webcam_open` / `webcam_close` / `webcam_reopen` | Ciclo de vida |
+| `webcam_capture` / `webcam_release_frame` | Captura zero-copy |
+| `webcam_set_timeout` | Timeout de captura (defecto 2000 ms) |
+| `webcam_get_actual_width/height`, `webcam_get_format` | Modo realmente negociado |
+| `webcam_get_parameter_ex`, `webcam_get_parameter_range`, `webcam_set_parameter`, `webcam_set_auto` | Controles |
+| `webcam_get/set_parameter_normalized` | Controles en 0.0 .. 1.0 |
+| `webcam_convert_size`, `webcam_convert_frame` | Conversion por software |
+| `webcam_last_error`, `webcam_strerror`, `webcam_version_string`, `webcam_api_version` | Utilidades |
+
+`webcam_get_parameter` (valor directo) se mantiene por compatibilidad, pero devuelve `-1` ante error y
+`-1` tambien puede ser un valor valido: prefiera `webcam_get_parameter_ex`.
+
+## Notas por plataforma
+
+**Linux**: los indices son los de `/dev/videoN`. El usuario necesita acceso al nodo (grupo `video`).
+Se usan buffers `mmap` (4) y `poll`; `webcam_capture` libera automaticamente el frame anterior.
+
+**Windows**: los indices son posiciones de enumeracion de Media Foundation. El `SourceReader` se abre con
+video processing habilitado, asi que puede entregar BGR32/NV12/YUY2 aunque la camara solo ofrezca MJPEG.
+`webcam_query_capabilities` lista los modos **nativos** de la camara. `ReadSample` es bloqueante: el
+timeout de `webcam_set_timeout` solo acota los reintentos ante samples vacios.
+
+## Tests
+
+`ctest` ejecuta `tests/test_main.c` contra un backend simulado (`src/webcam_fake.c`, patron de 4 colores):
+negociacion de formato, conversion de todos los formatos, stride negativo, MJPEG con y sin DHT, controles,
+desconexion/reapertura y argumentos invalidos. Los tests con hardware real deben hacerse a mano con `demo_app`.
+
+## Licencia
+
+El repositorio no declara licencia: agregue un archivo `LICENSE`. `third_party/stb/stb_image.h`
+es de dominio publico / MIT (ver el final del archivo).

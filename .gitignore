@@ -1,2 +1,8 @@
 /.vs
 /out
+
+# Build / CI
+build*/
+dist/
+package/
+*.ppm
